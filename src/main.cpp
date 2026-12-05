@@ -6,6 +6,7 @@
 #include <WiFi.h>
 #include <WiFiManager.h>
 #include <altcode.h>
+#include <menu.h>
 #include <tusb.h>
 #include "ble_keyboard.h"
 #include "secrets.h"
@@ -41,23 +42,28 @@ static void onKeyboardLeds(void *, esp_event_base_t, int32_t, void *data)
 // A USB host wins; Bluetooth is used when the stick runs on battery or a plain charger.
 static bool useBluetooth() { return !tud_ready() && blekbd::connected(); }
 
-// A keyboard can't ask what it types into, so Mac/Win is set by hand (double-click B) and saved
-// per Bluetooth computer. "mac" is the USB setting and the default for a new computer.
-static String layoutKey()
+// A keyboard can't ask what it types into, so Mac/Win is set by hand (settings screen) and saved
+// per Bluetooth computer. "mac" is the USB setting (no address) and the default for a new computer.
+static String layoutKey(const uint8_t *a)
 {
-  if (!useBluetooth())
+  if (!a)
     return "mac";
-  const uint8_t *a = blekbd::address();
   char key[14];
   snprintf(key, sizeof key, "m%02x%02x%02x%02x%02x%02x", a[0], a[1], a[2], a[3], a[4], a[5]);
   return key;
 }
 
-static bool isMacHost()
+static bool isMacLayout(const uint8_t *address)
 {
-  String key = layoutKey();
-  return prefs.getBool(key.c_str(), prefs.getBool("mac", false));
+  return prefs.getBool(layoutKey(address).c_str(), prefs.getBool("mac", false));
 }
+
+static void toggleLayout(const uint8_t *address)
+{
+  prefs.putBool(layoutKey(address).c_str(), !isMacLayout(address));
+}
+
+static bool isMacHost() { return isMacLayout(useBluetooth() ? blekbd::address() : nullptr); }
 
 static void sendKeys(uint8_t modifiers, uint8_t usage)
 {
@@ -204,7 +210,7 @@ static void drawScreen(const char *status)
   d.drawString(MODE_NAMES[mode], 8, 8);
   d.setTextSize(2);
   d.setTextColor(TFT_DARKGREY);
-  d.drawString("A: hold=rec B: mode", 8, d.height() - 24);
+  d.drawString("A:rec  B:mode/menu", 8, d.height() - 24);
   bool online = WiFi.status() == WL_CONNECTED;
   d.setTextColor(online ? TFT_GREEN : TFT_RED);
   d.drawString(online ? "WiFi" : "----", d.width() - 56, 8);
@@ -270,6 +276,179 @@ static void runWifiPortal()
   {
     serverUrl = url;
     prefs.putString("server", url);
+  }
+}
+
+static menu::State settings;
+static uint8_t chosen[6]; // the computer whose page is open
+static bool confirmForget;
+
+static const int MAX_COMPUTERS = 15;
+static const int MAX_ITEMS = MAX_COMPUTERS + 1; // plus the USB row
+
+static const char *layoutName(const uint8_t *address) { return isMacLayout(address) ? "Mac" : "Win"; }
+
+// Fills the rows of the current page and returns how many there are.
+static int menuItems(String *items, uint8_t (*computers)[6])
+{
+  int n = 0;
+  switch (settings.page)
+  {
+  case menu::ROOT:
+    items[n++] = "Switch computer";
+    items[n++] = "Computers";
+    items[n++] = "Wi-Fi";
+    items[n++] = String("Bluetooth: ") + (blekbd::enabled() ? "On" : "Off");
+    break;
+  case menu::COMPUTERS:
+  {
+    items[n++] = String("USB  ") + layoutName(nullptr);
+    int count = blekbd::bonded(computers, MAX_COMPUTERS);
+    for (int i = 0; i < count; i++)
+    {
+      int slot = blekbd::slot(computers[i]);
+      char s[20];
+      snprintf(s, sizeof s, "%s  %s %02x%02x", slot == 1 ? "BT1" : slot == 2 ? "BT2" : "---",
+               layoutName(computers[i]), computers[i][4], computers[i][5]);
+      items[n++] = s;
+    }
+    break;
+  }
+  case menu::COMPUTER:
+    items[n++] = String("Layout: ") + layoutName(chosen);
+    items[n++] = blekbd::slot(chosen) ? "Disconnect" : "Not connected";
+    items[n++] = confirmForget ? "Sure? A=forget" : "Forget";
+    break;
+  case menu::WIFI:
+    items[n++] = "Reconnect";
+    items[n++] = "Setup portal";
+    break;
+  case menu::CLOSED:
+    break;
+  }
+  return n;
+}
+
+static void drawMenu()
+{
+  static const char *TITLES[] = {"", "Settings", "Computers", "Computer", "Wi-Fi"};
+  static const int ROWS = 5;
+  String items[MAX_ITEMS];
+  uint8_t computers[MAX_COMPUTERS][6];
+  int count = menuItems(items, computers);
+  if (settings.cursor >= count)
+    settings.cursor = count - 1;
+  auto &d = M5.Display;
+  d.fillScreen(TFT_BLACK);
+  d.setTextSize(2);
+  d.setTextColor(TFT_DARKGREY);
+  d.drawString(TITLES[settings.page], 8, 4);
+  int top = settings.top(ROWS);
+  for (int i = top; i < count && i < top + ROWS; i++)
+  {
+    d.setTextColor(i == settings.cursor ? TFT_WHITE : TFT_DARKGREY);
+    int y = 28 + (i - top) * 20;
+    if (i == settings.cursor)
+      d.drawString(">", 8, y);
+    d.drawString(items[i], 28, y);
+  }
+}
+
+static void closeMenu(const char *status)
+{
+  settings = menu::State();
+  drawScreen(status);
+}
+
+// What a click on A does with the highlighted row.
+static void selectItem()
+{
+  String items[MAX_ITEMS];
+  uint8_t computers[MAX_COMPUTERS][6];
+  int count = menuItems(items, computers);
+  int i = settings.cursor;
+  if (i >= count)
+    return drawMenu();
+  switch (settings.page)
+  {
+  case menu::ROOT:
+    if (i == 0)
+      return closeMenu(blekbd::selectNext() ? "Switched" : "No 2nd computer");
+    if (i == 1)
+      settings.enter(menu::COMPUTERS);
+    if (i == 2)
+      settings.enter(menu::WIFI);
+    if (i == 3)
+    {
+      blekbd::setEnabled(!blekbd::enabled());
+      prefs.putBool("bt", blekbd::enabled());
+    }
+    break;
+  case menu::COMPUTERS:
+    if (i == 0)
+      toggleLayout(nullptr);
+    else
+    {
+      memcpy(chosen, computers[i - 1], sizeof chosen);
+      confirmForget = false;
+      settings.enter(menu::COMPUTER);
+    }
+    break;
+  case menu::COMPUTER:
+    if (i == 0)
+      toggleLayout(chosen);
+    if (i == 1)
+      blekbd::disconnect(chosen);
+    if (i == 2 && !confirmForget)
+      confirmForget = true;
+    else if (i == 2)
+    {
+      blekbd::forget(chosen);
+      prefs.remove(layoutKey(chosen).c_str());
+      settings.back();
+    }
+    break;
+  case menu::WIFI:
+    if (i == 0)
+    {
+      WiFi.reconnect();
+      return closeMenu("Connecting...");
+    }
+    // Restart into the portal: it is known to work at boot, before Bluetooth starts.
+    prefs.putBool("portal", true);
+    ESP.restart();
+    break;
+  case menu::CLOSED:
+    return;
+  }
+  drawMenu();
+}
+
+static void runMenu()
+{
+  if (M5.BtnB.wasHold())
+  {
+    settings.back();
+    if (settings.page == menu::CLOSED)
+      return closeMenu("Ready");
+    return drawMenu();
+  }
+  if (M5.BtnB.wasClicked())
+  {
+    String items[MAX_ITEMS];
+    uint8_t computers[MAX_COMPUTERS][6];
+    settings.next(menuItems(items, computers));
+    confirmForget = false;
+    return drawMenu();
+  }
+  if (M5.BtnA.wasClicked())
+    return selectItem();
+  // Connections come and go while the menu is open.
+  static int shownCount;
+  if (blekbd::count() != shownCount)
+  {
+    shownCount = blekbd::count();
+    drawMenu();
   }
 }
 
@@ -377,17 +556,33 @@ void setup()
   prefs.begin("stick");
   serverUrl = prefs.getString("server", "");
   M5.update();
-  if (M5.BtnB.isPressed() || serverUrl.isEmpty() || !WiFiManager().getWiFiIsSaved())
+  bool portalAsked = prefs.getBool("portal", false);
+  if (portalAsked)
+    prefs.remove("portal");
+  if (portalAsked || M5.BtnB.isPressed() || serverUrl.isEmpty() || !WiFiManager().getWiFiIsSaved())
     runWifiPortal();
   WiFi.mode(WIFI_STA);
   WiFi.begin(); // saved network; connects in the background and reconnects by itself
-  blekbd::begin("PathosDictator");
+  blekbd::begin("PathosDictator", prefs.getBool("bt", true));
   drawScreen(audio ? "Ready" : "No PSRAM!");
 }
 
 void loop()
 {
   M5.update();
+  if (!recording)
+    blekbd::follow();
+  if (settings.page != menu::CLOSED)
+  {
+    if (blekbd::passkey())
+      closeMenu("Ready"); // the pairing code must be visible
+    else
+    {
+      runMenu();
+      delay(10);
+      return;
+    }
+  }
   static bool wasOnline;
   if ((WiFi.status() == WL_CONNECTED) != wasOnline && !recording)
   {
@@ -401,8 +596,6 @@ void loop()
     lastBattery = millis();
     drawBattery();
   }
-  if (!recording)
-    blekbd::follow();
   static int shownHosts;
   int hosts = useBluetooth() + 2 * blekbd::count();
   if (hosts != shownHosts && !recording)
@@ -418,17 +611,13 @@ void loop()
     snprintf(s, sizeof s, "Pair: %06u", (unsigned)shownPasskey);
     drawScreen(shownPasskey ? s : "Ready");
   }
-  if (M5.BtnB.wasHold() && !recording)
+  if (M5.BtnB.wasHold() && !recording && !blekbd::passkey())
   {
-    bool switched = blekbd::selectNext();
-    drawScreen(switched ? "Switched" : "No 2nd computer");
+    settings.enter(menu::ROOT);
+    drawMenu();
+    return;
   }
-  if (M5.BtnB.wasDoubleClicked() && !recording)
-  {
-    prefs.putBool(layoutKey().c_str(), !isMacHost());
-    drawScreen("Ready");
-  }
-  if (M5.BtnB.wasSingleClicked() && !recording)
+  if (M5.BtnB.wasClicked() && !recording)
   {
     mode = Mode((mode + 1) % MODE_COUNT);
     drawScreen("Ready");

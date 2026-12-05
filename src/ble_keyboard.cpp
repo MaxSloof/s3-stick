@@ -33,6 +33,12 @@ struct Host {
 Host hosts[2];
 int current;
 esp_gatt_if_t gattsIf;
+volatile bool on;
+
+// Advertising stops on every connection; keep it going while a slot is free.
+void advertise() {
+  if (on && (!hosts[0].used || !hosts[1].used)) BLEDevice::startAdvertising();
+}
 
 void onGattsEvent(esp_gatts_cb_event_t, esp_gatt_if_t interface, esp_ble_gatts_cb_param_t *) { gattsIf = interface; }
 
@@ -44,6 +50,7 @@ Host *findByConnId(uint16_t connId) {
 
 struct ServerEvents : BLEServerCallbacks {
   void onConnect(BLEServer *, esp_ble_gatts_cb_param_t *param) override {
+    if (!on) return server->disconnect(param->connect.conn_id);
     for (Host &h : hosts) {
       if (h.used) continue;
       h.ready = false;
@@ -53,13 +60,12 @@ struct ServerEvents : BLEServerCallbacks {
       h.used = true;
       break;
     }
-    // Advertising stops on every connection; keep it going while a slot is free.
-    if (!hosts[0].used || !hosts[1].used) BLEDevice::startAdvertising();
+    advertise();
   }
   void onDisconnect(BLEServer *, esp_ble_gatts_cb_param_t *param) override {
     if (Host *h = findByConnId(param->disconnect.conn_id)) h->ready = h->used = false;
     pendingPasskey = 0;
-    BLEDevice::startAdvertising();
+    advertise();
   }
 };
 
@@ -101,7 +107,7 @@ struct LedReport : BLECharacteristicCallbacks {
 
 namespace blekbd {
 
-void begin(const char *name) {
+void begin(const char *name, bool enable) {
   BLEDevice::init(name);
   BLEDevice::setEncryptionLevel(ESP_BLE_SEC_ENCRYPT_MITM);
   BLEDevice::setSecurityCallbacks(new SecurityEvents);
@@ -132,7 +138,47 @@ void begin(const char *name) {
   BLEAdvertising *advertising = BLEDevice::getAdvertising();
   advertising->setAppearance(HID_KEYBOARD);
   advertising->addServiceUUID(hid->hidService()->getUUID());
-  BLEDevice::startAdvertising();
+  on = enable;
+  advertise();
+}
+
+void setEnabled(bool enable) {
+  on = enable;
+  if (on) return advertise();
+  BLEDevice::getAdvertising()->stop();
+  pendingPasskey = 0;
+  for (Host &h : hosts) {
+    if (!h.used) continue;
+    h.ready = false;
+    server->disconnect(h.connId);
+  }
+}
+
+bool enabled() { return on; }
+
+int bonded(uint8_t (*addresses)[6], int max) {
+  static esp_ble_bond_dev_t list[CONFIG_BT_SMP_MAX_BONDS];
+  int n = CONFIG_BT_SMP_MAX_BONDS;
+  if (esp_ble_get_bond_device_list(&n, list) != ESP_OK) return 0;
+  n = min(n, max);
+  for (int i = 0; i < n; i++) memcpy(addresses[i], list[i].bd_addr, 6);
+  return n;
+}
+
+int slot(const uint8_t *address) {
+  for (int i = 0; i < 2; i++)
+    if (hosts[i].ready && !memcmp(hosts[i].address, address, 6)) return i + 1;
+  return 0;
+}
+
+void disconnect(const uint8_t *address) {
+  if (int i = slot(address)) server->disconnect(hosts[i - 1].connId);
+}
+
+void forget(const uint8_t *address) {
+  disconnect(address);
+  esp_ble_remove_bond_device((uint8_t *)address);
+  delay(300);  // the stack removes it in the background; wait before the list is read again
 }
 
 bool connected() { return hosts[current].ready; }
