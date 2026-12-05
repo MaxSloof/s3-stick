@@ -52,6 +52,7 @@ python3 server/relay.py
 - [ ] Remote access away from home: WireGuard on the stick, or a public relay with TLS.
 - [ ] Save more than one Wi-Fi network (home plus phone hotspot).
 - [ ] Remove the test string typed on a short tap, or put it behind the dev build.
-- [ ] Longer recordings: stream chunks while recording (audio.cpp has `/v1/audio/transcriptions/live`) instead of uploading after release, which removes the 60 s cap.
+- [ ] Register as a Bluetooth keyboard as well as USB, so the stick works without a cable. The ESP32-S3 only has Bluetooth Low Energy, so this means BLE HID (HID over GATT), which Windows and macOS support. Check whether the work laptop's IT policy allows pairing.
+- [ ] Stream audio while recording instead of uploading after release, so transcription runs during the recording and the text arrives right after A is released. audio.cpp has `/v1/audio/transcriptions/live` for this. It also removes the 60 s cap.
 - [ ] Recording pipeline for long notes and meetings: see [docs/recording-pipeline.md](docs/recording-pipeline.md).
 - [ ] Fix the `[env:dev]` comment in `platformio.ini`: the serial port does not avoid the button routine for flashing.
