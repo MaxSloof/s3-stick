@@ -2,8 +2,10 @@
 
 Firmware for an M5Stack StickS3 (ESP32-S3) with two modes, switched with a click on button B:
 
-- **Keyboard**: hold A, speak, release. The stick types the transcription as a USB or Bluetooth keyboard. This is for a Windows work laptop that has no dictation of its own.
-- **Note**: hold A, speak, release. The audio and its transcript are saved on the server.
+Record by holding A while you speak, or tap A to start and press it again to stop.
+
+- **Keyboard**: the stick types the transcription as a USB or Bluetooth keyboard. This is for a Windows work laptop that has no dictation of its own.
+- **Note**: the audio and its transcript are saved on the server.
 
 The stick sends raw 16 kHz PCM over Wi-Fi to `server/relay.py`. The relay transcribes it with a local audio.cpp server running Parakeet TDT 0.6B v3, which handles mixed Dutch and English.
 
@@ -45,7 +47,7 @@ python3 server/relay.py
 - **Recording limits:**
   - Recordings are capped at 60 s, the size of the PSRAM buffer.
   - The first 200 ms and last 350 ms are trimmed, to drop the codec start-up and the button click.
-  - A tap on A shorter than 300 ms in Keyboard mode types a test string instead of recording.
+  - A press on A shorter than 300 ms counts as a tap.
 
 ## To do
 
@@ -54,7 +56,6 @@ python3 server/relay.py
 - [ ] Stop depending on the Mac's IP address, which changes (it has already gone from .5 to .30). Use an mDNS `.local` name, or move the relay to a fixed server.
 - [ ] Remote access away from home: WireGuard on the stick, or a public relay with TLS.
 - [ ] Save more than one Wi-Fi network (home plus phone hotspot).
-- [ ] Remove the test string typed on a short tap, or put it behind the dev build.
-- [ ] Stream audio while recording instead of uploading after release, so transcription runs during the recording and the text arrives right after A is released. audio.cpp has `/v1/audio/transcriptions/live` for this. It also removes the 60 s cap.
+- [ ] Stream audio while recording instead of uploading after release, so transcription runs during the recording and the text arrives right after recording stops. audio.cpp has `/v1/audio/transcriptions/live` for this. It also removes the 60 s cap.
 - [ ] Recording pipeline for long notes and meetings: see [docs/recording-pipeline.md](docs/recording-pipeline.md).
 - [ ] Fix the `[env:dev]` comment in `platformio.ini`: the serial port does not avoid the button routine for flashing.

@@ -27,9 +27,6 @@ static Mode mode = KEYBOARD;
 // Windows pushes the lock-key LED state to every keyboard; Alt codes only work with NumLock on.
 static volatile bool numLockOn = true;
 
-// Typed on a short tap of A, to test the keyboard path without the server. Covers accents, € and US-Intl dead keys.
-static const char *TEST_TEXT = "Hallo, it's a test: ideeën, café, één, naïef, € 5 -- \"quotes\" ~ ^ `";
-
 static const uint8_t HID_KEYPAD_1 = 0x59; // HID usage ids: keypad 1..9 are 0x59..0x61, 0 is 0x62
 static const uint8_t HID_KEYPAD_0 = 0x62;
 static const uint8_t HID_NUM_LOCK = 0x53;
@@ -271,9 +268,9 @@ static const uint32_t SAMPLE_RATE = 16000;
 // shortcut: 60 s cap (1.9 MB of the 8 MB PSRAM), raise it when long notes are needed.
 static const size_t MAX_SAMPLES = SAMPLE_RATE * 60;
 static const size_t CHUNK = SAMPLE_RATE / 10;     // the mic driver fills one 100 ms chunk at a time
-static const uint32_t TAP_MS = 300;               // shorter than this counts as a tap, not a recording
+static const uint32_t TAP_MS = 300;               // a shorter press keeps recording until the next press
 static const size_t SKIP_START = SAMPLE_RATE / 5; // 200 ms
-// Up to 2 queued chunks (200 ms) keep recording after release, so the click sits ~150-350 ms before the end.
+// Up to 2 queued chunks (200 ms) keep recording after the stop, so the button click sits ~150-350 ms before the end.
 static const size_t SKIP_END = SAMPLE_RATE * 35 / 100;
 
 static int16_t *audio;
@@ -521,7 +518,7 @@ static void startRecording()
   drawStatus("Recording...");
 }
 
-// Keeps both of the driver's request slots filled while the button is held.
+// Keeps both of the driver's request slots filled while recording.
 static void continueRecording()
 {
   while (M5.Mic.isRecording() < 2 && queued + CHUNK <= MAX_SAMPLES)
@@ -544,13 +541,7 @@ static void stopRecording()
   recording = false;
   while (M5.Mic.isRecording())
     delay(1); // let the last queued chunks finish
-  if (millis() - recStart < TAP_MS)
-  {
-    if (mode == KEYBOARD)
-      return typeAndTime(TEST_TEXT);
-    return drawStatus("Ready");
-  }
-  // Skip the codec's power-on transient and the click of the button being released.
+  // Skip the codec's power-on transient and the click of the button.
   size_t from = min(queued, SKIP_START), to = queued > from + SKIP_END ? queued - SKIP_END : from;
 #if ARDUINO_USB_CDC_ON_BOOT
   if (Serial)
@@ -700,11 +691,17 @@ void loop()
   }
   if (audio)
   {
+    // Hold to talk, or tap to start and press again to stop.
     if (M5.BtnA.wasPressed())
-      startRecording();
+    {
+      if (recording)
+        stopRecording(); // clears `recording`, so this press's release does nothing
+      else
+        startRecording();
+    }
     if (recording)
       continueRecording();
-    if (M5.BtnA.wasReleased() && recording)
+    if (M5.BtnA.wasReleased() && recording && millis() - recStart >= TAP_MS)
       stopRecording();
   }
   delay(10);
