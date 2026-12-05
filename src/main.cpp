@@ -211,27 +211,35 @@ static bool usbPowered()
   return M5.Power.getVBUSVoltage() > 4000; // mV; -1 means "not supported", which reads as unpowered
 }
 
+// 0..5 lit bars. Each bar covers 20 %, rounded to the nearest, so 10-29 % = 1 bar ... 90-100 % = 5 bars.
+// Below 10 % no bar is lit, which makes "almost empty" look different from "low".
+static int barsFor(int level)
+{
+  return constrain((level + 10) / 20, 0, 5);
+}
+
 static void drawBattery()
 {
   auto &d = M5.Display;
   int vbus = M5.Power.getVBUSVoltage();
   bool charging = M5.Power.isCharging() == m5::Power_Class::is_charging;
   int level = smoothedLevel(M5.Power.getBatteryLevel(), charging);
+  int bars = barsFor(level);
 #if ARDUINO_USB_CDC_ON_BOOT
   // vbus is the voltage at the USB-C port: ~5000 means a charger is attached, ~0 means nothing is.
-  Serial.printf("battery %d%% (raw %d%%) %dmV vbus=%dmV charging=%d\n", level, M5.Power.getBatteryLevel(),
+  Serial.printf("battery %d%% (raw %d%%) bars=%d %dmV vbus=%dmV charging=%d\n", level, M5.Power.getBatteryLevel(), bars,
                 M5.Power.getBatteryVoltage(), vbus, charging);
 #endif
   blekbd::setBattery(level);
-  char s[8];
-  if (charging)
-    snprintf(s, sizeof s, "chg");
-  else
-    snprintf(s, sizeof s, "%d%%", level);
-  d.fillRect(d.width() - 72, 34, 72, 16, TFT_BLACK);
-  d.setTextSize(2);
-  d.setTextColor(charging ? TFT_GREEN : level <= 15 ? TFT_RED : TFT_DARKGREY);
-  d.drawRightString(s, d.width() - 8, 34);
+
+  // Battery icon: 60x16 body, a small nub on the right, five 9 px bars inside.
+  uint16_t color = charging ? TFT_GREEN : bars <= 1 ? TFT_RED : TFT_DARKGREY;
+  int x = d.width() - 72, y = 34;
+  d.fillRect(x, y, 72, 16, TFT_BLACK);
+  d.drawRect(x, y, 60, 16, color);
+  d.fillRect(x + 60, y + 4, 4, 8, color);
+  for (int i = 0; i < bars; i++)
+    d.fillRect(x + 3 + i * 11, y + 3, 9, 10, color);
 }
 
 static void drawScreen(const char *status)
