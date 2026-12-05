@@ -593,6 +593,7 @@ void setup()
   auto cfg = M5.config();
   cfg.output_power = false; // the 5 V boost converter (Grove, Hat, IR) whines audibly and nothing here uses it
   M5.begin(cfg);
+  M5.Power.setBatteryCharge(true); // M5Unified leaves the power chip's charge switch as it found it on the StickS3
   M5.Display.setRotation(1);
   Keyboard.onEvent(ARDUINO_USB_HID_KEYBOARD_LED_EVENT, onKeyboardLeds);
   Keyboard.begin();
