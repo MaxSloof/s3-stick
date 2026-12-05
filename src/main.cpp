@@ -12,10 +12,18 @@
 
 USBHIDKeyboard Keyboard;
 
-enum Mode { KEYBOARD, NOTE, MODE_COUNT };
+enum Mode
+{
+  KEYBOARD,
+  NOTE,
+  MODE_COUNT
+};
 static const char *MODE_NAMES[] = {"Keyboard", "Note"};
 static const char *MODE_PARAMS[] = {"keyboard", "note"};
 static Mode mode = KEYBOARD;
+
+// Which computer we type into. A keyboard can't ask, so it is set by hand (hold B) and saved.
+static bool macHost;
 
 // Windows pushes the lock-key LED state to every keyboard; Alt codes only work with NumLock on.
 static volatile bool numLockOn = true;
@@ -23,78 +31,120 @@ static volatile bool numLockOn = true;
 // Typed on a short tap of A, to test the keyboard path without the server. Covers accents, € and US-Intl dead keys.
 static const char *TEST_TEXT = "Hallo, it's a test: ideeën, café, één, naïef, € 5 -- \"quotes\" ~ ^ `";
 
-static const uint8_t HID_KEYPAD_1 = 0x59;  // HID usage ids: keypad 1..9 are 0x59..0x61, 0 is 0x62
+static const uint8_t HID_KEYPAD_1 = 0x59; // HID usage ids: keypad 1..9 are 0x59..0x61, 0 is 0x62
 static const uint8_t HID_KEYPAD_0 = 0x62;
 static const uint8_t HID_NUM_LOCK = 0x53;
 
-static void onKeyboardLeds(void *, esp_event_base_t, int32_t, void *data) {
+static void onKeyboardLeds(void *, esp_event_base_t, int32_t, void *data)
+{
   numLockOn = ((arduino_usb_hid_keyboard_event_data_t *)data)->numlock;
 }
 
 // A USB host wins; Bluetooth is used when the stick runs on battery or a plain charger.
 static bool useBluetooth() { return !tud_ready() && blekbd::connected(); }
 
-static void sendKeys(uint8_t modifiers, uint8_t usage) {
+static void sendKeys(uint8_t modifiers, uint8_t usage)
+{
   KeyReport report = {};
   report.modifiers = modifiers;
   report.keys[0] = usage;
-  if (useBluetooth()) blekbd::send((const uint8_t *)&report);
-  else Keyboard.sendReport(&report);
+  if (useBluetooth())
+    blekbd::send((const uint8_t *)&report);
+  else
+    Keyboard.sendReport(&report);
 }
 
-static void tapRaw(uint8_t modifiers, uint8_t usage) {
+static void tapRaw(uint8_t modifiers, uint8_t usage)
+{
   sendKeys(modifiers, usage);
   sendKeys(modifiers, 0);
 }
 
-static const uint8_t MOD_LEFT_ALT = 0x04;
+static const uint8_t MOD_LEFT_SHIFT = 0x02;
+static const uint8_t MOD_LEFT_ALT = 0x04; // Option on a Mac
 
-static void typeAltCode(uint8_t code) {
+static void typeAltCode(uint8_t code)
+{
   bool toggled = !(useBluetooth() ? blekbd::numLockOn() : numLockOn);
-  if (toggled) tapRaw(0, HID_NUM_LOCK);
+  if (toggled)
+    tapRaw(0, HID_NUM_LOCK);
   char digits[5];
-  snprintf(digits, sizeof digits, "%04u", code);  // leading 0 selects Windows-1252, not the old DOS codepage
+  snprintf(digits, sizeof digits, "%04u", code); // leading 0 selects Windows-1252, not the old DOS codepage
   sendKeys(MOD_LEFT_ALT, 0);
-  for (char *d = digits; *d; d++) tapRaw(MOD_LEFT_ALT, *d == '0' ? HID_KEYPAD_0 : HID_KEYPAD_1 + (*d - '1'));
+  for (char *d = digits; *d; d++)
+    tapRaw(MOD_LEFT_ALT, *d == '0' ? HID_KEYPAD_0 : HID_KEYPAD_1 + (*d - '1'));
   sendKeys(0, 0);
-  if (toggled) tapRaw(0, HID_NUM_LOCK);
+  if (toggled)
+    tapRaw(0, HID_NUM_LOCK);
 }
 
 // The key still down on the Bluetooth side. A report lists the keys currently held, so the next
 // report releases it by itself; an explicit release doubles the number of (slow) reports.
 static uint8_t heldModifiers, heldUsage;
 
-static void releaseHeld() {
-  if (!heldUsage) return;
+static void releaseHeld()
+{
+  if (!heldUsage)
+    return;
   sendKeys(0, 0);
   heldUsage = 0;
 }
 
-static void typeAscii(char c) {
-  if (!useBluetooth()) {
+static void typeAscii(char c)
+{
+  if (!useBluetooth())
+  {
     Keyboard.write(c);
     return;
   }
   uint8_t modifiers, usage;
-  if (!blekbd::lookup(c, modifiers, usage)) return;
+  if (!blekbd::lookup(c, modifiers, usage))
+    return;
   // A repeated key needs a release to register twice; so does a Shift change, to keep capitals right.
-  if (usage == heldUsage || modifiers != heldModifiers) releaseHeld();
+  if (usage == heldUsage || modifiers != heldModifiers)
+    releaseHeld();
   sendKeys(modifiers, usage);
   heldModifiers = modifiers;
   heldUsage = usage;
 }
 
+static void typeMacOption(altcode::MacKeys keys)
+{
+  uint8_t modifiers, usage;
+  blekbd::lookup(keys.option, modifiers, usage);
+  tapRaw(MOD_LEFT_ALT | (keys.shift ? MOD_LEFT_SHIFT : 0), usage);
+  sendKeys(0, 0);
+  if (!keys.then)
+    return;
+  blekbd::lookup(keys.then, modifiers, usage);
+  tapRaw(modifiers, usage);
+  sendKeys(0, 0);
+}
+
 // Returns the number of characters typed.
-static unsigned typeText(const char *utf8) {
+static unsigned typeText(const char *utf8)
+{
   unsigned count = 0;
-  for (; *utf8; count++) {
+  for (; *utf8; count++)
+  {
     uint32_t cp = altcode::nextCodepoint(utf8);
-    if (!altcode::needsAltCode(cp)) {
+    altcode::MacKeys keys = altcode::mac(cp);
+    if (macHost ? cp < 0x80 : !altcode::needsAltCode(cp))
+    {
       typeAscii(cp);
-    } else if (uint8_t code = altcode::cp1252(cp)) {
+    }
+    else if (macHost && keys.option)
+    {
+      releaseHeld();
+      typeMacOption(keys);
+    }
+    else if (uint8_t code = macHost ? 0 : altcode::cp1252(cp))
+    {
       releaseHeld();
       typeAltCode(code);
-    } else {
+    }
+    else
+    {
       typeAscii('?');
     }
   }
@@ -102,7 +152,8 @@ static unsigned typeText(const char *utf8) {
   return count;
 }
 
-static void drawStatus(const char *status) {
+static void drawStatus(const char *status)
+{
   auto &d = M5.Display;
   d.fillRect(0, 60, d.width(), 20, TFT_BLACK);
   d.setTextSize(2);
@@ -110,7 +161,8 @@ static void drawStatus(const char *status) {
   d.drawString(status, 8, 60);
 }
 
-static void drawBattery() {
+static void drawBattery()
+{
   auto &d = M5.Display;
   int level = M5.Power.getBatteryLevel();
   bool charging = M5.Power.isCharging() == m5::Power_Class::is_charging;
@@ -126,7 +178,8 @@ static void drawBattery() {
   d.drawRightString(s, d.width() - 8, 34);
 }
 
-static void drawScreen(const char *status) {
+static void drawScreen(const char *status)
+{
   auto &d = M5.Display;
   d.fillScreen(TFT_BLACK);
   d.setTextColor(TFT_WHITE);
@@ -134,12 +187,15 @@ static void drawScreen(const char *status) {
   d.drawString(MODE_NAMES[mode], 8, 8);
   d.setTextSize(2);
   d.setTextColor(TFT_DARKGREY);
-  d.drawString("A: hold=rec  B: mode", 8, d.height() - 24);
+  d.drawString("A: hold=rec B: mode", 8, d.height() - 24);
   bool online = WiFi.status() == WL_CONNECTED;
   d.setTextColor(online ? TFT_GREEN : TFT_RED);
   d.drawString(online ? "WiFi" : "----", d.width() - 56, 8);
+  d.setTextColor(TFT_DARKGREY);
+  d.drawString(macHost ? "Mac" : "Win", 48, 34);
   drawBattery();
-  if (blekbd::connected()) {
+  if (blekbd::connected())
+  {
     d.setTextColor(TFT_BLUE);
     d.drawString("BT", 8, 34);
   }
@@ -150,9 +206,9 @@ static void drawScreen(const char *status) {
 static const uint32_t SAMPLE_RATE = 16000;
 // shortcut: 60 s cap (1.9 MB of the 8 MB PSRAM), raise it when long notes are needed.
 static const size_t MAX_SAMPLES = SAMPLE_RATE * 60;
-static const size_t CHUNK = SAMPLE_RATE / 10;  // the mic driver fills one 100 ms chunk at a time
-static const uint32_t TAP_MS = 300;            // shorter than this counts as a tap, not a recording
-static const size_t SKIP_START = SAMPLE_RATE / 5;  // 200 ms
+static const size_t CHUNK = SAMPLE_RATE / 10;     // the mic driver fills one 100 ms chunk at a time
+static const uint32_t TAP_MS = 300;               // shorter than this counts as a tap, not a recording
+static const size_t SKIP_START = SAMPLE_RATE / 5; // 200 ms
 // Up to 2 queued chunks (200 ms) keep recording after release, so the click sits ~150-350 ms before the end.
 static const size_t SKIP_END = SAMPLE_RATE * 35 / 100;
 
@@ -167,9 +223,11 @@ static String serverUrl;
 static const char *AP_SSID = "StickS3-Setup";
 
 // Blocks while the stick runs its own access point with a setup page (captive portal).
-static void runWifiPortal() {
-  char pass[9];  // fresh each time, so nobody nearby can join the setup network
-  for (int i = 0; i < 8; i++) pass[i] = "abcdefghjkmnpqrstuvwxyz23456789"[esp_random() % 31];
+static void runWifiPortal()
+{
+  char pass[9]; // fresh each time, so nobody nearby can join the setup network
+  for (int i = 0; i < 8; i++)
+    pass[i] = "abcdefghjkmnpqrstuvwxyz23456789"[esp_random() % 31];
   pass[8] = 0;
   auto &d = M5.Display;
   d.fillScreen(TFT_BLACK);
@@ -182,23 +240,25 @@ static void runWifiPortal() {
   d.drawString("Password:", 4, 72);
   d.setTextSize(2);
   d.drawString(pass, 4, 84);
-  String qr = String("WIFI:T:WPA;S:") + AP_SSID + ";P:" + pass + ";;";  // phone camera joins directly
+  String qr = String("WIFI:T:WPA;S:") + AP_SSID + ";P:" + pass + ";;"; // phone camera joins directly
   d.qrcode(qr.c_str(), d.width() - 128, 4, 124);
 
   WiFiManagerParameter server("server", "Server URL, e.g. http://192.168.1.10:8787", serverUrl.c_str(), 80);
   WiFiManager wm;
   wm.addParameter(&server);
-  wm.setConfigPortalTimeout(300);  // give up after 5 minutes and boot without Wi-Fi
+  wm.setConfigPortalTimeout(300); // give up after 5 minutes and boot without Wi-Fi
   wm.startConfigPortal(AP_SSID, pass);
   String url = server.getValue();
   url.trim();
-  if (url.startsWith("http://") && url != serverUrl) {
+  if (url.startsWith("http://") && url != serverUrl)
+  {
     serverUrl = url;
     prefs.putString("server", url);
   }
 }
 
-static void typeAndTime(const char *text) {
+static void typeAndTime(const char *text)
+{
   drawStatus("Typing...");
   uint32_t start = millis();
   unsigned count = typeText(text);
@@ -207,7 +267,8 @@ static void typeAndTime(const char *text) {
   drawStatus(s);
 }
 
-static void startRecording() {
+static void startRecording()
+{
   queued = 0;
   recording = true;
   recStart = millis();
@@ -215,13 +276,16 @@ static void startRecording() {
 }
 
 // Keeps both of the driver's request slots filled while the button is held.
-static void continueRecording() {
-  while (M5.Mic.isRecording() < 2 && queued + CHUNK <= MAX_SAMPLES) {
+static void continueRecording()
+{
+  while (M5.Mic.isRecording() < 2 && queued + CHUNK <= MAX_SAMPLES)
+  {
     M5.Mic.record(audio + queued, CHUNK, SAMPLE_RATE);
     queued += CHUNK;
   }
   static uint32_t lastDraw;
-  if (millis() - lastDraw > 250) {
+  if (millis() - lastDraw > 250)
+  {
     lastDraw = millis();
     char s[32];
     snprintf(s, sizeof s, queued + CHUNK > MAX_SAMPLES ? "Full %.1fs" : "Rec %.1fs", (millis() - recStart) / 1000.0f);
@@ -229,25 +293,33 @@ static void continueRecording() {
   }
 }
 
-static void stopRecording() {
+static void stopRecording()
+{
   recording = false;
-  while (M5.Mic.isRecording()) delay(1);  // let the last queued chunks finish
-  if (millis() - recStart < TAP_MS) {
-    if (mode == KEYBOARD) return typeAndTime(TEST_TEXT);
+  while (M5.Mic.isRecording())
+    delay(1); // let the last queued chunks finish
+  if (millis() - recStart < TAP_MS)
+  {
+    if (mode == KEYBOARD)
+      return typeAndTime(TEST_TEXT);
     return drawStatus("Ready");
   }
   // Skip the codec's power-on transient and the click of the button being released.
   size_t from = min(queued, SKIP_START), to = queued > from + SKIP_END ? queued - SKIP_END : from;
 #if ARDUINO_USB_CDC_ON_BOOT
-  if (Serial) {  // true only while a program on the computer has the port open
+  if (Serial)
+  { // true only while a program on the computer has the port open
     size_t bytes = (to - from) * sizeof(int16_t);
     Serial.printf("WAV %u\n", (unsigned)bytes);
-    Serial.write((const uint8_t *)(audio + from), bytes);  // raw little-endian PCM; tools/receive_wav.py adds the header
+    Serial.write((const uint8_t *)(audio + from), bytes); // raw little-endian PCM; tools/receive_wav.py adds the header
   }
 #endif
-  if (to == from) return drawStatus("Too short");
-  if (WiFi.status() != WL_CONNECTED) return drawStatus("No Wi-Fi");
-  if (serverUrl.isEmpty()) return drawStatus("No server: B+boot");
+  if (to == from)
+    return drawStatus("Too short");
+  if (WiFi.status() != WL_CONNECTED)
+    return drawStatus("No Wi-Fi");
+  if (serverUrl.isEmpty())
+    return drawStatus("No server: B+boot");
   drawStatus("Transcribing...");
   HTTPClient http;
   http.begin(serverUrl + "/transcribe?mode=" + MODE_PARAMS[mode]);
@@ -257,17 +329,21 @@ static void stopRecording() {
   int status = http.POST((uint8_t *)(audio + from), (to - from) * sizeof(int16_t));
   String text = status == 200 ? http.getString() : "";
   http.end();
-  if (status != 200) {
+  if (status != 200)
+  {
     char s[24];
-    snprintf(s, sizeof s, "Error %d", status);  // negative = no connection, e.g. relay not running
+    snprintf(s, sizeof s, "Error %d", status); // negative = no connection, e.g. relay not running
     return drawStatus(s);
   }
-  if (mode == NOTE) return drawStatus("Saved");
-  if (text.isEmpty()) return drawStatus("Nothing heard");
+  if (mode == NOTE)
+    return drawStatus("Saved");
+  if (text.isEmpty())
+    return drawStatus("Nothing heard");
   typeAndTime(text.c_str());
 }
 
-void setup() {
+void setup()
+{
   M5.begin();
   M5.Display.setRotation(1);
   Keyboard.onEvent(ARDUINO_USB_HID_KEYBOARD_LED_EVENT, onKeyboardLeds);
@@ -277,52 +353,70 @@ void setup() {
   Serial.begin();
 #endif
   // The codec outputs ~0.8 s of zeros after it starts, so it runs from boot instead of per recording.
-  M5.Speaker.end();  // mic and speaker share one audio codec and I2S bus
+  M5.Speaker.end(); // mic and speaker share one audio codec and I2S bus
   M5.Mic.begin();
   audio = (int16_t *)ps_malloc(MAX_SAMPLES * sizeof(int16_t));
   prefs.begin("stick");
   serverUrl = prefs.getString("server", "");
+  macHost = prefs.getBool("mac", false);
   M5.update();
-  if (M5.BtnB.isPressed() || serverUrl.isEmpty() || !WiFiManager().getWiFiIsSaved()) runWifiPortal();
+  if (M5.BtnB.isPressed() || serverUrl.isEmpty() || !WiFiManager().getWiFiIsSaved())
+    runWifiPortal();
   WiFi.mode(WIFI_STA);
-  WiFi.begin();  // saved network; connects in the background and reconnects by itself
+  WiFi.begin(); // saved network; connects in the background and reconnects by itself
   blekbd::begin("StickS3 Keyboard");
   drawScreen(audio ? "Ready" : "No PSRAM!");
 }
 
-void loop() {
+void loop()
+{
   M5.update();
   static bool wasOnline;
-  if ((WiFi.status() == WL_CONNECTED) != wasOnline && !recording) {
+  if ((WiFi.status() == WL_CONNECTED) != wasOnline && !recording)
+  {
     wasOnline = !wasOnline;
     drawScreen(wasOnline ? "Ready" : "Connecting...");
   }
   // Not while recording: the Wi-Fi upload sags the battery voltage and the reading drops.
   static uint32_t lastBattery;
-  if (!recording && millis() - lastBattery > 30000) {
+  if (!recording && millis() - lastBattery > 30000)
+  {
     lastBattery = millis();
     drawBattery();
   }
   static bool wasBluetooth;
-  if (blekbd::connected() != wasBluetooth && !recording) {
+  if (blekbd::connected() != wasBluetooth && !recording)
+  {
     wasBluetooth = !wasBluetooth;
     drawScreen("Ready");
   }
   static uint32_t shownPasskey;
-  if (blekbd::passkey() != shownPasskey && !recording) {
+  if (blekbd::passkey() != shownPasskey && !recording)
+  {
     shownPasskey = blekbd::passkey();
     char s[20];
     snprintf(s, sizeof s, "Pair: %06u", (unsigned)shownPasskey);
     drawScreen(shownPasskey ? s : "Ready");
   }
-  if (M5.BtnB.wasPressed() && !recording) {
+  if (M5.BtnB.wasHold() && !recording)
+  {
+    macHost = !macHost;
+    prefs.putBool("mac", macHost);
+    drawScreen("Ready");
+  }
+  if (M5.BtnB.wasClicked() && !recording)
+  {
     mode = Mode((mode + 1) % MODE_COUNT);
     drawScreen("Ready");
   }
-  if (audio) {
-    if (M5.BtnA.wasPressed()) startRecording();
-    if (recording) continueRecording();
-    if (M5.BtnA.wasReleased() && recording) stopRecording();
+  if (audio)
+  {
+    if (M5.BtnA.wasPressed())
+      startRecording();
+    if (recording)
+      continueRecording();
+    if (M5.BtnA.wasReleased() && recording)
+      stopRecording();
   }
   delay(10);
 }

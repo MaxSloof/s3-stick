@@ -1,6 +1,6 @@
 # StickS3 dictation and voice notes
 
-Firmware for an M5Stack StickS3 (ESP32-S3) with two modes, switched with button B:
+Firmware for an M5Stack StickS3 (ESP32-S3) with two modes, switched with a click on button B:
 
 - **Keyboard**: hold A, speak, release. The stick types the transcription as a USB or Bluetooth keyboard. This is for a Windows work laptop that has no dictation of its own.
 - **Note**: hold A, speak, release. The audio and its transcript are saved on the server.
@@ -36,7 +36,7 @@ python3 server/relay.py
 
 ## Gotchas
 
-- **Typing on Windows:** non-ASCII characters and the US-International dead keys (`` ' " ` ~ ^ ``) are typed as Alt codes, and the stick turns NumLock on to do it. On a Mac these show up as digits.
+- **Host computer:** hold B to switch between `Win` and `Mac`; the stick can't detect it and remembers your choice. `Win` types non-ASCII characters and the US-International dead keys (`` ' " ` ~ ^ ``) as Alt codes, turning NumLock on to do it. `Mac` expects the US layout and types accents and `€` with Option; other characters become `?`.
 - **Audio noise:** the mic picks up hiss and an electrical whine at about 5.8 and 2.9 kHz, coming from the board. Software can't remove it at the source.
   - The relay filters the whine out of saved note audio.
   - Transcription gets the unfiltered audio, because filtering ruined the Dutch transcription.

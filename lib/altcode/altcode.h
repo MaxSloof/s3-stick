@@ -43,4 +43,42 @@ inline bool needsAltCode(uint32_t cp) {
   return cp == '\'' || cp == '"' || cp == '`' || cp == '~' || cp == '^';
 }
 
+// How the Mac US layout types a non-ASCII character: Option (+ Shift) + `option`, then
+// `then` if that was a dead key. option == 0 means there is no mapping.
+struct MacKeys {
+  char option;
+  bool shift;
+  char then;
+};
+
+inline MacKeys mac(uint32_t cp) {
+  static const struct {
+    char option;
+    const char *letters;
+    uint8_t latin1[12];
+  } accents[] = {
+      {'e', "aeiouAEIOU", {0xE1, 0xE9, 0xED, 0xF3, 0xFA, 0xC1, 0xC9, 0xCD, 0xD3, 0xDA}},
+      {'`', "aeiouAEIOU", {0xE0, 0xE8, 0xEC, 0xF2, 0xF9, 0xC0, 0xC8, 0xCC, 0xD2, 0xD9}},
+      {'u', "aeiouAEIOUy", {0xE4, 0xEB, 0xEF, 0xF6, 0xFC, 0xC4, 0xCB, 0xCF, 0xD6, 0xDC, 0xFF}},
+      {'i', "aeiouAEIOU", {0xE2, 0xEA, 0xEE, 0xF4, 0xFB, 0xC2, 0xCA, 0xCE, 0xD4, 0xDB}},
+      {'n', "anoANO", {0xE3, 0xF1, 0xF5, 0xC3, 0xD1, 0xD5}},
+  };
+  for (const auto &a : accents)
+    for (int i = 0; a.letters[i]; i++)
+      if (a.latin1[i] == cp) return {a.option, false, a.letters[i]};
+  switch (cp) {
+    case 0xE7: return {'c', false, 0};    // ç
+    case 0xC7: return {'c', true, 0};     // Ç
+    case 0x20AC: return {'2', true, 0};   // €
+    case 0x2026: return {';', false, 0};  // …
+    case 0x2018: return {']', false, 0};  // ‘
+    case 0x2019: return {']', true, 0};   // ’
+    case 0x201C: return {'[', false, 0};  // “
+    case 0x201D: return {'[', true, 0};   // ”
+    case 0x2013: return {'-', false, 0};  // –
+    case 0x2014: return {'-', true, 0};   // —
+  }
+  return {0, false, 0};
+}
+
 }  // namespace altcode
