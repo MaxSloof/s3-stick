@@ -1,0 +1,241 @@
+#include <M5Unified.h>
+#include <USB.h>
+#include <USBHIDKeyboard.h>
+#include <HTTPClient.h>
+#include <Preferences.h>
+#include <WiFi.h>
+#include <WiFiManager.h>
+#include <altcode.h>
+#include "secrets.h"
+
+USBHIDKeyboard Keyboard;
+
+enum Mode { KEYBOARD, NOTE, MODE_COUNT };
+static const char *MODE_NAMES[] = {"Keyboard", "Note"};
+static const char *MODE_PARAMS[] = {"keyboard", "note"};
+static Mode mode = KEYBOARD;
+
+// Windows pushes the lock-key LED state to every keyboard; Alt codes only work with NumLock on.
+static volatile bool numLockOn = true;
+
+// Typed on a short tap of A, to test the keyboard path without the server. Covers accents, € and US-Intl dead keys.
+static const char *TEST_TEXT = "Hallo, it's a test: ideeën, café, één, naïef, € 5 -- \"quotes\" ~ ^ `";
+
+static const uint8_t HID_KEYPAD_1 = 0x59;  // HID usage ids: keypad 1..9 are 0x59..0x61, 0 is 0x62
+static const uint8_t HID_KEYPAD_0 = 0x62;
+static const uint8_t HID_NUM_LOCK = 0x53;
+
+static void onKeyboardLeds(void *, esp_event_base_t, int32_t, void *data) {
+  numLockOn = ((arduino_usb_hid_keyboard_event_data_t *)data)->numlock;
+}
+
+static void tapRaw(uint8_t usage) {
+  Keyboard.pressRaw(usage);
+  Keyboard.releaseRaw(usage);
+}
+
+static void typeAltCode(uint8_t code) {
+  bool toggled = !numLockOn;
+  if (toggled) tapRaw(HID_NUM_LOCK);
+  char digits[5];
+  snprintf(digits, sizeof digits, "%04u", code);  // leading 0 selects Windows-1252, not the old DOS codepage
+  Keyboard.press(KEY_LEFT_ALT);
+  for (char *d = digits; *d; d++) tapRaw(*d == '0' ? HID_KEYPAD_0 : HID_KEYPAD_1 + (*d - '1'));
+  Keyboard.release(KEY_LEFT_ALT);
+  if (toggled) tapRaw(HID_NUM_LOCK);
+}
+
+static void typeText(const char *utf8) {
+  while (*utf8) {
+    uint32_t cp = altcode::nextCodepoint(utf8);
+    if (!altcode::needsAltCode(cp)) {
+      Keyboard.write(cp);
+    } else if (uint8_t code = altcode::cp1252(cp)) {
+      typeAltCode(code);
+    } else {
+      Keyboard.write('?');
+    }
+  }
+}
+
+static void drawStatus(const char *status) {
+  auto &d = M5.Display;
+  d.fillRect(0, 60, d.width(), 20, TFT_BLACK);
+  d.setTextSize(2);
+  d.setTextColor(TFT_DARKGREY);
+  d.drawString(status, 8, 60);
+}
+
+static void drawScreen(const char *status) {
+  auto &d = M5.Display;
+  d.fillScreen(TFT_BLACK);
+  d.setTextColor(TFT_WHITE);
+  d.setTextSize(3);
+  d.drawString(MODE_NAMES[mode], 8, 8);
+  d.setTextSize(2);
+  d.setTextColor(TFT_DARKGREY);
+  d.drawString("A: hold=rec  B: mode", 8, d.height() - 24);
+  bool online = WiFi.status() == WL_CONNECTED;
+  d.setTextColor(online ? TFT_GREEN : TFT_RED);
+  d.drawString(online ? "WiFi" : "----", d.width() - 56, 8);
+  drawStatus(status);
+}
+
+// 16 kHz mono 16-bit is what speech-to-text services expect; 32 KB per second.
+static const uint32_t SAMPLE_RATE = 16000;
+// shortcut: 60 s cap (1.9 MB of the 8 MB PSRAM), raise it when long notes are needed.
+static const size_t MAX_SAMPLES = SAMPLE_RATE * 60;
+static const size_t CHUNK = SAMPLE_RATE / 10;  // the mic driver fills one 100 ms chunk at a time
+static const uint32_t TAP_MS = 300;            // shorter than this counts as a tap, not a recording
+static const size_t SKIP_START = SAMPLE_RATE / 5;  // 200 ms
+// Up to 2 queued chunks (200 ms) keep recording after release, so the click sits ~150-350 ms before the end.
+static const size_t SKIP_END = SAMPLE_RATE * 35 / 100;
+
+static int16_t *audio;
+static size_t queued;
+static bool recording;
+static uint32_t recStart;
+
+// Wi-Fi credentials live in the ESP32's own Wi-Fi storage; the server URL in our NVS namespace.
+static Preferences prefs;
+static String serverUrl;
+static const char *AP_SSID = "StickS3-Setup";
+
+// Blocks while the stick runs its own access point with a setup page (captive portal).
+static void runWifiPortal() {
+  char pass[9];  // fresh each time, so nobody nearby can join the setup network
+  for (int i = 0; i < 8; i++) pass[i] = "abcdefghjkmnpqrstuvwxyz23456789"[esp_random() % 31];
+  pass[8] = 0;
+  auto &d = M5.Display;
+  d.fillScreen(TFT_BLACK);
+  d.setTextColor(TFT_WHITE);
+  d.setTextSize(2);
+  d.drawString("Setup", 4, 4);
+  d.setTextSize(1);
+  d.drawString("Join Wi-Fi:", 4, 36);
+  d.drawString(AP_SSID, 4, 48);
+  d.drawString("Password:", 4, 72);
+  d.setTextSize(2);
+  d.drawString(pass, 4, 84);
+  String qr = String("WIFI:T:WPA;S:") + AP_SSID + ";P:" + pass + ";;";  // phone camera joins directly
+  d.qrcode(qr.c_str(), d.width() - 128, 4, 124);
+
+  WiFiManagerParameter server("server", "Server URL, e.g. http://192.168.1.10:8787", serverUrl.c_str(), 80);
+  WiFiManager wm;
+  wm.addParameter(&server);
+  wm.setConfigPortalTimeout(300);  // give up after 5 minutes and boot without Wi-Fi
+  wm.startConfigPortal(AP_SSID, pass);
+  String url = server.getValue();
+  url.trim();
+  if (url.startsWith("http://") && url != serverUrl) {
+    serverUrl = url;
+    prefs.putString("server", url);
+  }
+}
+
+static void startRecording() {
+  queued = 0;
+  recording = true;
+  recStart = millis();
+  drawStatus("Recording...");
+}
+
+// Keeps both of the driver's request slots filled while the button is held.
+static void continueRecording() {
+  while (M5.Mic.isRecording() < 2 && queued + CHUNK <= MAX_SAMPLES) {
+    M5.Mic.record(audio + queued, CHUNK, SAMPLE_RATE);
+    queued += CHUNK;
+  }
+  static uint32_t lastDraw;
+  if (millis() - lastDraw > 250) {
+    lastDraw = millis();
+    char s[32];
+    snprintf(s, sizeof s, queued + CHUNK > MAX_SAMPLES ? "Full %.1fs" : "Rec %.1fs", (millis() - recStart) / 1000.0f);
+    drawStatus(s);
+  }
+}
+
+static void stopRecording() {
+  recording = false;
+  while (M5.Mic.isRecording()) delay(1);  // let the last queued chunks finish
+  if (millis() - recStart < TAP_MS) {
+    if (mode == KEYBOARD) {
+      drawStatus("Typing...");
+      typeText(TEST_TEXT);
+    }
+    drawStatus("Ready");
+    return;
+  }
+  // Skip the codec's power-on transient and the click of the button being released.
+  size_t from = min(queued, SKIP_START), to = queued > from + SKIP_END ? queued - SKIP_END : from;
+#if ARDUINO_USB_CDC_ON_BOOT
+  if (Serial) {  // true only while a program on the computer has the port open
+    size_t bytes = (to - from) * sizeof(int16_t);
+    Serial.printf("WAV %u\n", (unsigned)bytes);
+    Serial.write((const uint8_t *)(audio + from), bytes);  // raw little-endian PCM; tools/receive_wav.py adds the header
+  }
+#endif
+  if (to == from) return drawStatus("Too short");
+  if (WiFi.status() != WL_CONNECTED) return drawStatus("No Wi-Fi");
+  if (serverUrl.isEmpty()) return drawStatus("No server: B+boot");
+  drawStatus("Transcribing...");
+  HTTPClient http;
+  http.begin(serverUrl + "/transcribe?mode=" + MODE_PARAMS[mode]);
+  http.addHeader("Authorization", "Bearer " STICK_TOKEN);
+  http.addHeader("Content-Type", "application/octet-stream");
+  http.setTimeout(30000);
+  int status = http.POST((uint8_t *)(audio + from), (to - from) * sizeof(int16_t));
+  String text = status == 200 ? http.getString() : "";
+  http.end();
+  if (status != 200) {
+    char s[24];
+    snprintf(s, sizeof s, "Error %d", status);  // negative = no connection, e.g. relay not running
+    return drawStatus(s);
+  }
+  if (mode == NOTE) return drawStatus("Saved");
+  if (text.isEmpty()) return drawStatus("Nothing heard");
+  drawStatus("Typing...");
+  typeText(text.c_str());
+  drawStatus("Ready");
+}
+
+void setup() {
+  M5.begin();
+  M5.Display.setRotation(1);
+  Keyboard.onEvent(ARDUINO_USB_HID_KEYBOARD_LED_EVENT, onKeyboardLeds);
+  Keyboard.begin();
+  USB.begin();
+#if ARDUINO_USB_CDC_ON_BOOT
+  Serial.begin();
+#endif
+  // The codec outputs ~0.8 s of zeros after it starts, so it runs from boot instead of per recording.
+  M5.Speaker.end();  // mic and speaker share one audio codec and I2S bus
+  M5.Mic.begin();
+  audio = (int16_t *)ps_malloc(MAX_SAMPLES * sizeof(int16_t));
+  prefs.begin("stick");
+  serverUrl = prefs.getString("server", "");
+  M5.update();
+  if (M5.BtnB.isPressed() || serverUrl.isEmpty() || !WiFiManager().getWiFiIsSaved()) runWifiPortal();
+  WiFi.mode(WIFI_STA);
+  WiFi.begin();  // saved network; connects in the background and reconnects by itself
+  drawScreen(audio ? "Ready" : "No PSRAM!");
+}
+
+void loop() {
+  M5.update();
+  static bool wasOnline;
+  if ((WiFi.status() == WL_CONNECTED) != wasOnline && !recording) {
+    wasOnline = !wasOnline;
+    drawScreen(wasOnline ? "Ready" : "Connecting...");
+  }
+  if (M5.BtnB.wasPressed() && !recording) {
+    mode = Mode((mode + 1) % MODE_COUNT);
+    drawScreen("Ready");
+  }
+  if (audio) {
+    if (M5.BtnA.wasPressed()) startRecording();
+    if (recording) continueRecording();
+    if (M5.BtnA.wasReleased() && recording) stopRecording();
+  }
+  delay(10);
+}
