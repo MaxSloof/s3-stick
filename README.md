@@ -31,12 +31,12 @@ python3 server/relay.py
 
 - **Flashing:** auto-reset doesn't work. Hold power for about 2 s until the green LED blinks, upload, then single-click power to boot. The stick stays in download mode until you do.
 - **Secrets:** create `include/secrets.h` (gitignored) with `#define STICK_TOKEN "<random string>"`. The firmware and the relay both read it.
-- **Bluetooth:** pair "PathosDictator" and enter the code shown on the stick. A computer on the USB cable takes priority over Bluetooth.
+- **Bluetooth:** pair "PathosDictator" and enter the code shown on the stick. Two computers can be connected at once; hold B to switch between them (`BT1`/`BT2`, numbered in the order they connected). A computer on the USB cable takes priority over Bluetooth.
 - **Wi-Fi:** on first boot, or when B is held during boot, the stick opens the `StickS3-Setup` access point. Its password and QR code are on the screen. Enter your Wi-Fi network and the server URL, e.g. `http://192.168.55.30:8787`.
 
 ## Gotchas
 
-- **Host computer:** hold B to switch between `Win` and `Mac`; the stick can't detect it and remembers your choice. `Win` types non-ASCII characters and the US-International dead keys (`` ' " ` ~ ^ ``) as Alt codes, turning NumLock on to do it. `Mac` expects the US layout and types accents and `€` with Option; other characters become `?`.
+- **Host computer:** double-click B to switch between `Win` and `Mac`; the stick can't detect it and remembers your choice per Bluetooth computer (and one for USB). `Win` types non-ASCII characters and the US-International dead keys (`` ' " ` ~ ^ ``) as Alt codes, turning NumLock on to do it. `Mac` expects the US layout and types accents and `€` with Option; other characters become `?`.
 - **5 V output is off:** the boost converter behind it whines audibly, on battery and on USB. For a Grove sensor, a Hat that needs 5 V, or IR, turn it on with `M5.Power.setExtOutput(true)` and expect the whine.
 - **Audio noise:** the mic picks up hiss and an electrical whine at about 5.8 and 2.9 kHz, coming from the board. Software can't remove it at the source.
   - The relay filters the whine out of saved note audio.

@@ -11,6 +11,7 @@
 #include "secrets.h"
 
 USBHIDKeyboard Keyboard;
+static Preferences prefs;
 
 enum Mode
 {
@@ -21,9 +22,6 @@ enum Mode
 static const char *MODE_NAMES[] = {"Keyboard", "Note"};
 static const char *MODE_PARAMS[] = {"keyboard", "note"};
 static Mode mode = KEYBOARD;
-
-// Which computer we type into. A keyboard can't ask, so it is set by hand (hold B) and saved.
-static bool macHost;
 
 // Windows pushes the lock-key LED state to every keyboard; Alt codes only work with NumLock on.
 static volatile bool numLockOn = true;
@@ -42,6 +40,24 @@ static void onKeyboardLeds(void *, esp_event_base_t, int32_t, void *data)
 
 // A USB host wins; Bluetooth is used when the stick runs on battery or a plain charger.
 static bool useBluetooth() { return !tud_ready() && blekbd::connected(); }
+
+// A keyboard can't ask what it types into, so Mac/Win is set by hand (double-click B) and saved
+// per Bluetooth computer. "mac" is the USB setting and the default for a new computer.
+static String layoutKey()
+{
+  if (!useBluetooth())
+    return "mac";
+  const uint8_t *a = blekbd::address();
+  char key[14];
+  snprintf(key, sizeof key, "m%02x%02x%02x%02x%02x%02x", a[0], a[1], a[2], a[3], a[4], a[5]);
+  return key;
+}
+
+static bool isMacHost()
+{
+  String key = layoutKey();
+  return prefs.getBool(key.c_str(), prefs.getBool("mac", false));
+}
 
 static void sendKeys(uint8_t modifiers, uint8_t usage)
 {
@@ -124,6 +140,7 @@ static void typeMacOption(altcode::MacKeys keys)
 // Returns the number of characters typed.
 static unsigned typeText(const char *utf8)
 {
+  bool macHost = isMacHost();
   unsigned count = 0;
   for (; *utf8; count++)
   {
@@ -192,12 +209,12 @@ static void drawScreen(const char *status)
   d.setTextColor(online ? TFT_GREEN : TFT_RED);
   d.drawString(online ? "WiFi" : "----", d.width() - 56, 8);
   d.setTextColor(TFT_DARKGREY);
-  d.drawString(macHost ? "Mac" : "Win", 48, 34);
+  d.drawString(isMacHost() ? "Mac" : "Win", 48, 34);
   drawBattery();
-  if (blekbd::connected())
+  if (useBluetooth())
   {
     d.setTextColor(TFT_BLUE);
-    d.drawString("BT", 8, 34);
+    d.drawString(blekbd::count() < 2 ? "BT" : blekbd::selected() ? "BT2" : "BT1", 8, 34);
   }
   drawStatus(status);
 }
@@ -218,7 +235,6 @@ static bool recording;
 static uint32_t recStart;
 
 // Wi-Fi credentials live in the ESP32's own Wi-Fi storage; the server URL in our NVS namespace.
-static Preferences prefs;
 static String serverUrl;
 static const char *AP_SSID = "StickS3-Setup";
 
@@ -360,7 +376,6 @@ void setup()
   audio = (int16_t *)ps_malloc(MAX_SAMPLES * sizeof(int16_t));
   prefs.begin("stick");
   serverUrl = prefs.getString("server", "");
-  macHost = prefs.getBool("mac", false);
   M5.update();
   if (M5.BtnB.isPressed() || serverUrl.isEmpty() || !WiFiManager().getWiFiIsSaved())
     runWifiPortal();
@@ -386,10 +401,13 @@ void loop()
     lastBattery = millis();
     drawBattery();
   }
-  static bool wasBluetooth;
-  if (blekbd::connected() != wasBluetooth && !recording)
+  if (!recording)
+    blekbd::follow();
+  static int shownHosts;
+  int hosts = useBluetooth() + 2 * blekbd::count();
+  if (hosts != shownHosts && !recording)
   {
-    wasBluetooth = !wasBluetooth;
+    shownHosts = hosts;
     drawScreen("Ready");
   }
   static uint32_t shownPasskey;
@@ -402,11 +420,15 @@ void loop()
   }
   if (M5.BtnB.wasHold() && !recording)
   {
-    macHost = !macHost;
-    prefs.putBool("mac", macHost);
+    bool switched = blekbd::selectNext();
+    drawScreen(switched ? "Switched" : "No 2nd computer");
+  }
+  if (M5.BtnB.wasDoubleClicked() && !recording)
+  {
+    prefs.putBool(layoutKey().c_str(), !isMacHost());
     drawScreen("Ready");
   }
-  if (M5.BtnB.wasClicked() && !recording)
+  if (M5.BtnB.wasSingleClicked() && !recording)
   {
     mode = Mode((mode + 1) % MODE_COUNT);
     drawScreen("Ready");
