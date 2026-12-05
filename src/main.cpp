@@ -66,6 +66,21 @@ static void drawStatus(const char *status) {
   d.drawString(status, 8, 60);
 }
 
+static void drawBattery() {
+  auto &d = M5.Display;
+  int level = M5.Power.getBatteryLevel();
+  bool charging = M5.Power.isCharging() == m5::Power_Class::is_charging;
+#if ARDUINO_USB_CDC_ON_BOOT
+  Serial.printf("battery %d%% %dmV charging=%d\n", level, M5.Power.getBatteryVoltage(), charging);
+#endif
+  char s[8];
+  snprintf(s, sizeof s, "%s%d%%", charging ? "+" : "", level);
+  d.fillRect(d.width() - 72, 34, 72, 16, TFT_BLACK);
+  d.setTextSize(2);
+  d.setTextColor(level <= 15 && !charging ? TFT_RED : TFT_DARKGREY);
+  d.drawRightString(s, d.width() - 8, 34);
+}
+
 static void drawScreen(const char *status) {
   auto &d = M5.Display;
   d.fillScreen(TFT_BLACK);
@@ -78,6 +93,7 @@ static void drawScreen(const char *status) {
   bool online = WiFi.status() == WL_CONNECTED;
   d.setTextColor(online ? TFT_GREEN : TFT_RED);
   d.drawString(online ? "WiFi" : "----", d.width() - 56, 8);
+  drawBattery();
   drawStatus(status);
 }
 
@@ -227,6 +243,12 @@ void loop() {
   if ((WiFi.status() == WL_CONNECTED) != wasOnline && !recording) {
     wasOnline = !wasOnline;
     drawScreen(wasOnline ? "Ready" : "Connecting...");
+  }
+  // Not while recording: the Wi-Fi upload sags the battery voltage and the reading drops.
+  static uint32_t lastBattery;
+  if (!recording && millis() - lastBattery > 30000) {
+    lastBattery = millis();
+    drawBattery();
   }
   if (M5.BtnB.wasPressed() && !recording) {
     mode = Mode((mode + 1) % MODE_COUNT);
