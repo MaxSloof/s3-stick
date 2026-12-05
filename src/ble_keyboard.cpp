@@ -23,26 +23,87 @@ const uint8_t REPORT_MAP[] = {
 BLEServer *server;
 BLEHIDDevice *hid;
 BLECharacteristic *input;
-volatile bool ready;
-volatile bool numLock = true;
 volatile uint32_t pendingPasskey;
 
+struct Host {
+  volatile bool used, ready, numLock;
+  uint16_t connId;
+  esp_bd_addr_t address;
+};
+Host hosts[2];
+int current;
+esp_gatt_if_t gattsIf;
+volatile bool on;
+volatile bool pairing;
+uint32_t pairingSince;
+
+// Advertising stops on every connection; keep it going while a slot is free.
+void advertise() {
+  if (on && (!hosts[0].used || !hosts[1].used)) BLEDevice::startAdvertising();
+}
+
+void onGattsEvent(esp_gatts_cb_event_t, esp_gatt_if_t interface, esp_ble_gatts_cb_param_t *) { gattsIf = interface; }
+
+Host *findByConnId(uint16_t connId) {
+  for (Host &h : hosts)
+    if (h.used && h.connId == connId) return &h;
+  return nullptr;
+}
+
 struct ServerEvents : BLEServerCallbacks {
-  void onDisconnect(BLEServer *) override {
-    ready = false;
+  void onConnect(BLEServer *, esp_ble_gatts_cb_param_t *param) override {
+    if (!on) return server->disconnect(param->connect.conn_id);
+    for (Host &h : hosts) {
+      if (h.used) continue;
+      h.ready = false;
+      h.numLock = true;
+      h.connId = param->connect.conn_id;
+      memcpy(h.address, param->connect.remote_bda, sizeof h.address);
+      h.used = true;
+      break;
+    }
+    advertise();
+  }
+  void onDisconnect(BLEServer *, esp_ble_gatts_cb_param_t *param) override {
+    if (Host *h = findByConnId(param->disconnect.conn_id)) h->ready = h->used = false;
     pendingPasskey = 0;
-    BLEDevice::startAdvertising();
+    advertise();
   }
 };
+
+}  // namespace
+
+bool blekbd::pairingOpen() { return pairing && millis() - pairingSince < 60000; }
+
+namespace {
 
 struct SecurityEvents : BLESecurityCallbacks {
   uint32_t onPassKeyRequest() override { return 0; }
   bool onSecurityRequest() override { return true; }
   bool onConfirmPIN(uint32_t) override { return false; }
-  void onPassKeyNotify(uint32_t key) override { pendingPasskey = key; }
+  // Only a new pairing needs a code. Outside the window we never show it, so it cannot succeed.
+  void onPassKeyNotify(uint32_t key) override {
+    if (blekbd::pairingOpen()) {
+      pendingPasskey = key;
+      return;
+    }
+    for (Host &h : hosts)
+      if (h.used && !h.ready) server->disconnect(h.connId);
+  }
   void onAuthenticationComplete(esp_ble_auth_cmpl_t result) override {
+    if (pendingPasskey && result.success) pairing = false;  // one computer per window
     pendingPasskey = 0;
-    ready = result.success;
+    // After pairing the address can differ from the one that connected (privacy addresses), so
+    // fall back to the connection still waiting for this.
+    Host *match = nullptr;
+    for (Host &h : hosts)
+      if (h.used && !memcmp(h.address, result.bd_addr, sizeof h.address)) match = &h;
+    for (Host &h : hosts)
+      if (!match && h.used && !h.ready) match = &h;
+    if (match) {
+      memcpy(match->address, result.bd_addr, sizeof match->address);
+      match->ready = result.success;
+    }
     if (!result.success) {
       esp_ble_gap_disconnect(result.bd_addr);
       return;
@@ -53,8 +114,9 @@ struct SecurityEvents : BLESecurityCallbacks {
 };
 
 struct LedReport : BLECharacteristicCallbacks {
-  void onWrite(BLECharacteristic *c) override {
-    if (!c->getValue().empty()) numLock = c->getValue()[0] & 1;
+  void onWrite(BLECharacteristic *c, esp_ble_gatts_cb_param_t *param) override {
+    Host *h = findByConnId(param->write.conn_id);
+    if (h && !c->getValue().empty()) h->numLock = c->getValue()[0] & 1;
   }
 };
 
@@ -62,10 +124,11 @@ struct LedReport : BLECharacteristicCallbacks {
 
 namespace blekbd {
 
-void begin(const char *name) {
+void begin(const char *name, bool enable) {
   BLEDevice::init(name);
   BLEDevice::setEncryptionLevel(ESP_BLE_SEC_ENCRYPT_MITM);
   BLEDevice::setSecurityCallbacks(new SecurityEvents);
+  BLEDevice::setCustomGattsHandler(onGattsEvent);
   server = BLEDevice::createServer();
   server->setCallbacks(new ServerEvents);
 
@@ -92,23 +155,85 @@ void begin(const char *name) {
   BLEAdvertising *advertising = BLEDevice::getAdvertising();
   advertising->setAppearance(HID_KEYBOARD);
   advertising->addServiceUUID(hid->hidService()->getUUID());
-  BLEDevice::startAdvertising();
+  on = enable;
+  advertise();
 }
 
-bool connected() { return ready; }
+void setEnabled(bool enable) {
+  on = enable;
+  if (on) return advertise();
+  pairing = false;
+  BLEDevice::getAdvertising()->stop();
+  pendingPasskey = 0;
+  for (Host &h : hosts) {
+    if (!h.used) continue;
+    h.ready = false;
+    server->disconnect(h.connId);
+  }
+}
+
+bool enabled() { return on; }
+
+void allowPairing() {
+  pairingSince = millis();
+  pairing = true;
+}
+
+bool full() { return hosts[0].used && hosts[1].used; }
+
+int bonded(uint8_t (*addresses)[6], int max) {
+  static esp_ble_bond_dev_t list[CONFIG_BT_SMP_MAX_BONDS];
+  int n = CONFIG_BT_SMP_MAX_BONDS;
+  if (esp_ble_get_bond_device_list(&n, list) != ESP_OK) return 0;
+  n = min(n, max);
+  for (int i = 0; i < n; i++) memcpy(addresses[i], list[i].bd_addr, 6);
+  return n;
+}
+
+int slot(const uint8_t *address) {
+  for (int i = 0; i < 2; i++)
+    if (hosts[i].ready && !memcmp(hosts[i].address, address, 6)) return i + 1;
+  return 0;
+}
+
+void disconnect(const uint8_t *address) {
+  if (int i = slot(address)) server->disconnect(hosts[i - 1].connId);
+}
+
+void forget(const uint8_t *address) {
+  disconnect(address);
+  esp_ble_remove_bond_device((uint8_t *)address);
+  delay(300);  // the stack removes it in the background; wait before the list is read again
+}
+
+bool connected() { return hosts[current].ready; }
+int count() { return hosts[0].ready + hosts[1].ready; }
+int selected() { return current; }
+const uint8_t *address() { return hosts[current].address; }
+
+bool selectNext() {
+  if (!hosts[1 - current].ready) return false;
+  current = 1 - current;
+  return true;
+}
+
+void follow() {
+  if (!connected()) selectNext();
+}
 uint32_t passkey() { return pendingPasskey; }
-bool numLockOn() { return numLock; }
+bool numLockOn() { return hosts[current].numLock; }
 
 void setBattery(int percent) {
   if (hid) hid->setBatteryLevel(constrain(percent, 0, 100));
 }
 
 void send(const uint8_t report[8]) {
-  if (!ready) return;
+  if (!connected()) return;
+  uint16_t connId = hosts[current].connId;
   // A report sent while the radio queue is full is lost, so wait for room (at most 100 ms).
-  for (int i = 0; i < 100 && !esp_ble_get_cur_sendable_packets_num(server->getConnId()); i++) delay(1);
-  input->setValue((uint8_t *)report, 8);
-  input->notify();
+  for (int i = 0; i < 100 && !esp_ble_get_cur_sendable_packets_num(connId); i++) delay(1);
+  // Not input->notify(): that sends to every connected computer.
+  esp_ble_gatts_send_indicate(gattsIf, connId, input->getHandle(), 8, (uint8_t *)report, false);
   // shortcut: up to ~125 characters/s, because the queue count lags behind notify(); raise if text drops.
   delay(4);
 }
