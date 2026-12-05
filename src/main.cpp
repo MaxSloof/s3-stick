@@ -232,14 +232,14 @@ static void drawBattery()
 #endif
   blekbd::setBattery(level);
 
-  // Battery icon: 60x16 body, a small nub on the right, five 9 px bars inside.
+  // Battery icon: 39x16 body, a small nub on the right, five 5 px bars inside.
   uint16_t color = charging ? TFT_GREEN : bars <= 1 ? TFT_RED : TFT_DARKGREY;
-  int x = d.width() - 72, y = 34;
-  d.fillRect(x, y, 72, 16, TFT_BLACK);
-  d.drawRect(x, y, 60, 16, color);
-  d.fillRect(x + 60, y + 4, 4, 8, color);
+  int x = d.width() - 51, y = 34;
+  d.fillRect(x, y, 43, 16, TFT_BLACK);
+  d.drawRect(x, y, 39, 16, color);
+  d.fillRect(x + 39, y + 4, 4, 8, color);
   for (int i = 0; i < bars; i++)
-    d.fillRect(x + 3 + i * 11, y + 3, 9, 10, color);
+    d.fillRect(x + 3 + i * 7, y + 3, 5, 10, color);
 }
 
 static void drawScreen(const char *status)
