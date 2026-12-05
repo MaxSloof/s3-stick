@@ -1,0 +1,111 @@
+"""Receives recordings from the stick, transcribes them with audio.cpp and returns the text.
+
+Start audio.cpp first; it keeps the model loaded (a cold CLI run takes ~10 s):
+  audiocpp_server --backend metal --task asr --family parakeet_tdt --model-id parakeet \
+    --model ~/models/Parakeet-TDT-0.6B-v3-GGUF/parakeet-tdt-0.6b-v3-q8_0.gguf
+Then: python3 server/relay.py
+"""
+import hmac
+import io
+import json
+import re
+import subprocess
+import time
+import urllib.request
+import uuid
+import wave
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import parse_qs, urlparse
+
+ROOT = Path(__file__).resolve().parent.parent
+TOKEN = re.search(r'#define\s+STICK_TOKEN\s+"([^"]+)"', (ROOT / "include/secrets.h").read_text()).group(1)
+ASR_URL = "http://127.0.0.1:8080/v1/audio/transcriptions"
+NOTES = ROOT / "notes"
+SAMPLE_RATE = 16000
+MAX_BYTES = SAMPLE_RATE * 2 * 60  # matches the stick's 60 s buffer
+# Tuned on the stick's mic, which picks up an electrical whine at ~5.8 kHz (and 2.9 kHz) on top of hiss.
+# Low-pass at 4.5 kHz removes the whine (speech stays clear: phones cut at 3.4 kHz), the notch the 2.9 kHz
+# tone, then afftdn the remaining hiss. Background went from -27 to -72 dBFS, speech level unchanged.
+DENOISE = "lowpass=f=4500,lowpass=f=4500,bandreject=f=2880:width_type=h:w=150,afftdn=nr=40:nf=-20"
+
+
+def save_note_audio(pcm: bytes, stem: Path) -> Path:
+    """Denoised 24 kbps Opus (~10x smaller than WAV); falls back to the raw WAV so audio is never lost."""
+    opus = stem.with_suffix(".opus")
+    cmd = ["ffmpeg", "-v", "error", "-y", "-f", "s16le", "-ar", str(SAMPLE_RATE), "-ac", "1", "-i", "-",
+           "-af", DENOISE, "-c:a", "libopus", "-b:a", "24k", str(opus)]
+    try:
+        subprocess.run(cmd, input=pcm, check=True, timeout=60)
+        return opus
+    except (OSError, subprocess.SubprocessError) as e:
+        print(f"Opus encoding failed ({e}), saving WAV")
+        wav = stem.with_suffix(".wav")
+        wav.write_bytes(to_wav(pcm))
+        return wav
+
+
+def to_wav(pcm: bytes) -> bytes:
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(SAMPLE_RATE)
+        w.writeframes(pcm)
+    return buf.getvalue()
+
+
+def transcribe(wav: bytes) -> str:
+    b = uuid.uuid4().hex
+    body = (
+        f'--{b}\r\nContent-Disposition: form-data; name="model"\r\n\r\nparakeet\r\n'
+        f'--{b}\r\nContent-Disposition: form-data; name="file"; filename="rec.wav"\r\n'
+        "Content-Type: audio/wav\r\n\r\n"
+    ).encode() + wav + f"\r\n--{b}--\r\n".encode()
+    req = urllib.request.Request(ASR_URL, body, {"Content-Type": f"multipart/form-data; boundary={b}"})
+    with urllib.request.urlopen(req, timeout=60) as r:
+        return json.load(r)["text"].strip()
+
+
+class Handler(BaseHTTPRequestHandler):
+    def reply(self, status: int, text: str):
+        data = text.encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "text/plain; charset=utf-8")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def do_POST(self):
+        url = urlparse(self.path)
+        mode = parse_qs(url.query).get("mode", [""])[0]
+        if url.path != "/transcribe" or mode not in ("keyboard", "note"):
+            return self.reply(404, "not found")
+        if not hmac.compare_digest(self.headers.get("Authorization", ""), f"Bearer {TOKEN}"):
+            return self.reply(401, "unauthorized")
+        size = int(self.headers.get("Content-Length") or 0)
+        if not 0 < size <= MAX_BYTES or size % 2:
+            return self.reply(400, "bad length")
+        pcm = self.rfile.read(size)
+
+        if mode == "note":  # keep the audio before transcribing, so a failed transcription loses nothing
+            (NOTES / "audio").mkdir(parents=True, exist_ok=True)
+            audio = save_note_audio(pcm, NOTES / "audio" / time.strftime("%Y%m%d-%H%M%S"))
+        try:
+            text = transcribe(to_wav(pcm))  # the original, not the denoised audio: denoising can hurt recognition
+        except Exception as e:
+            self.log_error("transcription failed: %s", e)
+            return self.reply(502, "transcription failed")
+
+        if mode == "note":
+            with open(NOTES / f"{time.strftime('%Y-%m-%d')}.md", "a") as f:
+                f.write(f"- {time.strftime('%H:%M')} {text or '(nothing heard)'} ([audio](audio/{audio.name}))\n")
+        else:
+            # One line, plus a space so the next dictation doesn't glue onto this one. A newline would press Enter.
+            text = " ".join(text.split()) + " " if text else ""
+        self.log_message("%s: %r", mode, text)
+        self.reply(200, text)
+
+
+print("Relay listening on :8787")
+ThreadingHTTPServer(("0.0.0.0", 8787), Handler).serve_forever()
