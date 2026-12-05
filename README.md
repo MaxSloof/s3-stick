@@ -37,6 +37,7 @@ python3 server/relay.py
 ## Gotchas
 
 - **Host computer:** hold B to switch between `Win` and `Mac`; the stick can't detect it and remembers your choice. `Win` types non-ASCII characters and the US-International dead keys (`` ' " ` ~ ^ ``) as Alt codes, turning NumLock on to do it. `Mac` expects the US layout and types accents and `€` with Option; other characters become `?`.
+- **5 V output is off:** the boost converter behind it whines audibly, on battery and on USB. For a Grove sensor, a Hat that needs 5 V, or IR, turn it on with `M5.Power.setExtOutput(true)` and expect the whine.
 - **Audio noise:** the mic picks up hiss and an electrical whine at about 5.8 and 2.9 kHz, coming from the board. Software can't remove it at the source.
   - The relay filters the whine out of saved note audio.
   - Transcription gets the unfiltered audio, because filtering ruined the Dutch transcription.
