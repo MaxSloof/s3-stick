@@ -6,6 +6,8 @@
 #include <WiFi.h>
 #include <WiFiManager.h>
 #include <altcode.h>
+#include <tusb.h>
+#include "ble_keyboard.h"
 #include "secrets.h"
 
 USBHIDKeyboard Keyboard;
@@ -29,33 +31,75 @@ static void onKeyboardLeds(void *, esp_event_base_t, int32_t, void *data) {
   numLockOn = ((arduino_usb_hid_keyboard_event_data_t *)data)->numlock;
 }
 
-static void tapRaw(uint8_t usage) {
-  Keyboard.pressRaw(usage);
-  Keyboard.releaseRaw(usage);
+// A USB host wins; Bluetooth is used when the stick runs on battery or a plain charger.
+static bool useBluetooth() { return !tud_ready() && blekbd::connected(); }
+
+static void sendKeys(uint8_t modifiers, uint8_t usage) {
+  KeyReport report = {};
+  report.modifiers = modifiers;
+  report.keys[0] = usage;
+  if (useBluetooth()) blekbd::send((const uint8_t *)&report);
+  else Keyboard.sendReport(&report);
 }
+
+static void tapRaw(uint8_t modifiers, uint8_t usage) {
+  sendKeys(modifiers, usage);
+  sendKeys(modifiers, 0);
+}
+
+static const uint8_t MOD_LEFT_ALT = 0x04;
 
 static void typeAltCode(uint8_t code) {
-  bool toggled = !numLockOn;
-  if (toggled) tapRaw(HID_NUM_LOCK);
+  bool toggled = !(useBluetooth() ? blekbd::numLockOn() : numLockOn);
+  if (toggled) tapRaw(0, HID_NUM_LOCK);
   char digits[5];
   snprintf(digits, sizeof digits, "%04u", code);  // leading 0 selects Windows-1252, not the old DOS codepage
-  Keyboard.press(KEY_LEFT_ALT);
-  for (char *d = digits; *d; d++) tapRaw(*d == '0' ? HID_KEYPAD_0 : HID_KEYPAD_1 + (*d - '1'));
-  Keyboard.release(KEY_LEFT_ALT);
-  if (toggled) tapRaw(HID_NUM_LOCK);
+  sendKeys(MOD_LEFT_ALT, 0);
+  for (char *d = digits; *d; d++) tapRaw(MOD_LEFT_ALT, *d == '0' ? HID_KEYPAD_0 : HID_KEYPAD_1 + (*d - '1'));
+  sendKeys(0, 0);
+  if (toggled) tapRaw(0, HID_NUM_LOCK);
 }
 
-static void typeText(const char *utf8) {
-  while (*utf8) {
+// The key still down on the Bluetooth side. A report lists the keys currently held, so the next
+// report releases it by itself; an explicit release doubles the number of (slow) reports.
+static uint8_t heldModifiers, heldUsage;
+
+static void releaseHeld() {
+  if (!heldUsage) return;
+  sendKeys(0, 0);
+  heldUsage = 0;
+}
+
+static void typeAscii(char c) {
+  if (!useBluetooth()) {
+    Keyboard.write(c);
+    return;
+  }
+  uint8_t modifiers, usage;
+  if (!blekbd::lookup(c, modifiers, usage)) return;
+  // A repeated key needs a release to register twice; so does a Shift change, to keep capitals right.
+  if (usage == heldUsage || modifiers != heldModifiers) releaseHeld();
+  sendKeys(modifiers, usage);
+  heldModifiers = modifiers;
+  heldUsage = usage;
+}
+
+// Returns the number of characters typed.
+static unsigned typeText(const char *utf8) {
+  unsigned count = 0;
+  for (; *utf8; count++) {
     uint32_t cp = altcode::nextCodepoint(utf8);
     if (!altcode::needsAltCode(cp)) {
-      Keyboard.write(cp);
+      typeAscii(cp);
     } else if (uint8_t code = altcode::cp1252(cp)) {
+      releaseHeld();
       typeAltCode(code);
     } else {
-      Keyboard.write('?');
+      typeAscii('?');
     }
   }
+  releaseHeld();
+  return count;
 }
 
 static void drawStatus(const char *status) {
@@ -73,6 +117,7 @@ static void drawBattery() {
 #if ARDUINO_USB_CDC_ON_BOOT
   Serial.printf("battery %d%% %dmV charging=%d\n", level, M5.Power.getBatteryVoltage(), charging);
 #endif
+  blekbd::setBattery(level);
   char s[8];
   snprintf(s, sizeof s, "%s%d%%", charging ? "+" : "", level);
   d.fillRect(d.width() - 72, 34, 72, 16, TFT_BLACK);
@@ -94,6 +139,10 @@ static void drawScreen(const char *status) {
   d.setTextColor(online ? TFT_GREEN : TFT_RED);
   d.drawString(online ? "WiFi" : "----", d.width() - 56, 8);
   drawBattery();
+  if (blekbd::connected()) {
+    d.setTextColor(TFT_BLUE);
+    d.drawString("BT", 8, 34);
+  }
   drawStatus(status);
 }
 
@@ -149,6 +198,15 @@ static void runWifiPortal() {
   }
 }
 
+static void typeAndTime(const char *text) {
+  drawStatus("Typing...");
+  uint32_t start = millis();
+  unsigned count = typeText(text);
+  char s[24];
+  snprintf(s, sizeof s, "%u ch in %.1fs", count, (millis() - start) / 1000.0f);
+  drawStatus(s);
+}
+
 static void startRecording() {
   queued = 0;
   recording = true;
@@ -175,12 +233,8 @@ static void stopRecording() {
   recording = false;
   while (M5.Mic.isRecording()) delay(1);  // let the last queued chunks finish
   if (millis() - recStart < TAP_MS) {
-    if (mode == KEYBOARD) {
-      drawStatus("Typing...");
-      typeText(TEST_TEXT);
-    }
-    drawStatus("Ready");
-    return;
+    if (mode == KEYBOARD) return typeAndTime(TEST_TEXT);
+    return drawStatus("Ready");
   }
   // Skip the codec's power-on transient and the click of the button being released.
   size_t from = min(queued, SKIP_START), to = queued > from + SKIP_END ? queued - SKIP_END : from;
@@ -210,9 +264,7 @@ static void stopRecording() {
   }
   if (mode == NOTE) return drawStatus("Saved");
   if (text.isEmpty()) return drawStatus("Nothing heard");
-  drawStatus("Typing...");
-  typeText(text.c_str());
-  drawStatus("Ready");
+  typeAndTime(text.c_str());
 }
 
 void setup() {
@@ -234,6 +286,7 @@ void setup() {
   if (M5.BtnB.isPressed() || serverUrl.isEmpty() || !WiFiManager().getWiFiIsSaved()) runWifiPortal();
   WiFi.mode(WIFI_STA);
   WiFi.begin();  // saved network; connects in the background and reconnects by itself
+  blekbd::begin("StickS3 Keyboard");
   drawScreen(audio ? "Ready" : "No PSRAM!");
 }
 
@@ -249,6 +302,18 @@ void loop() {
   if (!recording && millis() - lastBattery > 30000) {
     lastBattery = millis();
     drawBattery();
+  }
+  static bool wasBluetooth;
+  if (blekbd::connected() != wasBluetooth && !recording) {
+    wasBluetooth = !wasBluetooth;
+    drawScreen("Ready");
+  }
+  static uint32_t shownPasskey;
+  if (blekbd::passkey() != shownPasskey && !recording) {
+    shownPasskey = blekbd::passkey();
+    char s[20];
+    snprintf(s, sizeof s, "Pair: %06u", (unsigned)shownPasskey);
+    drawScreen(shownPasskey ? s : "Ready");
   }
   if (M5.BtnB.wasPressed() && !recording) {
     mode = Mode((mode + 1) % MODE_COUNT);

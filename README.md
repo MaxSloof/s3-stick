@@ -2,7 +2,7 @@
 
 Firmware for an M5Stack StickS3 (ESP32-S3) with two modes, switched with button B:
 
-- **Keyboard**: hold A, speak, release. The stick shows up as a USB keyboard and types the transcription. This is for a Windows work laptop that has no dictation of its own.
+- **Keyboard**: hold A, speak, release. The stick types the transcription as a USB or Bluetooth keyboard. This is for a Windows work laptop that has no dictation of its own.
 - **Note**: hold A, speak, release. The audio and its transcript are saved on the server.
 
 The stick sends raw 16 kHz PCM over Wi-Fi to `server/relay.py`. The relay transcribes it with a local audio.cpp server running Parakeet TDT 0.6B v3, which handles mixed Dutch and English.
@@ -31,6 +31,7 @@ python3 server/relay.py
 
 - **Flashing:** auto-reset doesn't work. Hold power for about 2 s until the green LED blinks, upload, then single-click power to boot. The stick stays in download mode until you do.
 - **Secrets:** create `include/secrets.h` (gitignored) with `#define STICK_TOKEN "<random string>"`. The firmware and the relay both read it.
+- **Bluetooth:** pair "StickS3 Keyboard" and enter the code shown on the stick. A computer on the USB cable takes priority over Bluetooth.
 - **Wi-Fi:** on first boot, or when B is held during boot, the stick opens the `StickS3-Setup` access point. Its password and QR code are on the screen. Enter your Wi-Fi network and the server URL, e.g. `http://192.168.55.30:8787`.
 
 ## Gotchas
@@ -46,13 +47,12 @@ python3 server/relay.py
 
 ## To do
 
-- [ ] Test the `work` build on the Windows laptop: Alt codes, NumLock handling and the US-International layout.
+- [ ] Test the `work` build on the Windows laptop: Alt codes, NumLock handling and the US-International layout, over USB and Bluetooth (the IT policy may block pairing).
 - [ ] Check whether the 200 ms start trim clips the first syllable. The mic is now always on, so 0–50 ms may be enough.
 - [ ] Stop depending on the Mac's IP address, which changes (it has already gone from .5 to .30). Use an mDNS `.local` name, or move the relay to a fixed server.
 - [ ] Remote access away from home: WireGuard on the stick, or a public relay with TLS.
 - [ ] Save more than one Wi-Fi network (home plus phone hotspot).
 - [ ] Remove the test string typed on a short tap, or put it behind the dev build.
-- [ ] Register as a Bluetooth keyboard as well as USB, so the stick works without a cable. The ESP32-S3 only has Bluetooth Low Energy, so this means BLE HID (HID over GATT), which Windows and macOS support. Check whether the work laptop's IT policy allows pairing.
 - [ ] Stream audio while recording instead of uploading after release, so transcription runs during the recording and the text arrives right after A is released. audio.cpp has `/v1/audio/transcriptions/live` for this. It also removes the 60 s cap.
 - [ ] Recording pipeline for long notes and meetings: see [docs/recording-pipeline.md](docs/recording-pipeline.md).
 - [ ] Fix the `[env:dev]` comment in `platformio.ini`: the serial port does not avoid the button routine for flashing.
