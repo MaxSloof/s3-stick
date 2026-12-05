@@ -31,7 +31,7 @@ python3 server/relay.py
 
 - **Flashing:** auto-reset doesn't work. Hold power for about 2 s until the green LED blinks, upload, then single-click power to boot. The stick stays in download mode until you do.
 - **Secrets:** create `include/secrets.h` (gitignored) with `#define STICK_TOKEN "<random string>"`. The firmware and the relay both read it.
-- **Bluetooth:** choose Settings > Computers > Pair new computer, then within 60 s pair "PathosDictator" and enter the code shown on the stick. Two computers can be connected at once (`BT1`/`BT2`, numbered in the order they connected). A computer on the USB cable takes priority over Bluetooth.
+- **Bluetooth:** choose Settings > Computers > Pair new computer, then within 60 s pair "PathosDictator". If the computer or phone shows the same code as the stick, click A and accept there; if it asks for a code, enter the stick's. Two computers can be connected at once (`BT1`/`BT2`, numbered in the order they connected). A computer on the USB cable takes priority over Bluetooth.
 - **Settings:** hold B. B click moves, A click selects, B hold goes back. Switch computer (selected on opening), manage paired computers and their layout, reconnect Wi-Fi or open its setup, turn Bluetooth off.
 - **Wi-Fi:** on first boot, from the settings screen, or when B is held during boot, the stick opens the `StickS3-Setup` access point. Its password and QR code are on the screen. Enter your Wi-Fi network and the server URL, e.g. `http://192.168.55.30:8787`.
 

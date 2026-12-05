@@ -670,6 +670,22 @@ void loop()
     char s[20];
     snprintf(s, sizeof s, "Pair: %06u", (unsigned)shownPasskey);
     drawScreen(shownPasskey ? s : "Ready");
+    if (blekbd::needsConfirm())
+      M5.Display.drawString("A:yes B:no", 8, 84); // below the code
+  }
+  if (blekbd::needsConfirm() && !recording)
+  {
+    if (M5.BtnA.wasClicked())
+      blekbd::confirm(true);
+    else if (M5.BtnB.wasClicked())
+      blekbd::confirm(false);
+    else
+    {
+      delay(10);
+      return;
+    }
+    M5.Display.fillRect(0, 84, M5.Display.width(), 20, TFT_BLACK);
+    return;
   }
   if (M5.BtnB.wasHold() && !recording && !blekbd::passkey())
   {

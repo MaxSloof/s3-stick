@@ -21,7 +21,9 @@ int bonded(uint8_t (*addresses)[6], int max);  // paired computers, connected or
 int slot(const uint8_t *address);              // 1 or 2 if connected, else 0
 void disconnect(const uint8_t *address);       // the computer may reconnect right away
 void forget(const uint8_t *address);           // deletes the pairing
-uint32_t passkey();  // nonzero while a new host is waiting for this code to be typed
+uint32_t passkey();  // nonzero while a new host is pairing with this code
+bool needsConfirm();     // the host shows a code too; answer with confirm() if it matches ours
+void confirm(bool yes);
 bool numLockOn();
 void setBattery(int percent);  // shown in the host's Bluetooth settings
 void send(const uint8_t report[8]);  // modifiers, reserved, 6 key usage ids

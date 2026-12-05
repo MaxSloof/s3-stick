@@ -24,6 +24,7 @@ BLEServer *server;
 BLEHIDDevice *hid;
 BLECharacteristic *input;
 volatile uint32_t pendingPasskey;
+volatile bool awaitingConfirm, accepted;
 
 struct Host {
   volatile bool used, ready, numLock;
@@ -80,8 +81,18 @@ namespace {
 struct SecurityEvents : BLESecurityCallbacks {
   uint32_t onPassKeyRequest() override { return 0; }
   bool onSecurityRequest() override { return true; }
-  bool onConfirmPIN(uint32_t) override { return false; }
-  // Only a new pairing needs a code. Outside the window we never show it, so it cannot succeed.
+  // Numeric comparison: both sides show the same code. The library replies with our return value,
+  // so this holds up the Bluetooth callback task until a button answers (or the host gives up).
+  bool onConfirmPIN(uint32_t key) override {
+    if (!blekbd::pairingOpen()) return false;
+    accepted = false;
+    pendingPasskey = key;
+    awaitingConfirm = true;
+    for (uint32_t start = millis(); awaitingConfirm && millis() - start < 25000;) delay(10);
+    awaitingConfirm = false;
+    return accepted;
+  }
+  // Hosts that can only type get this instead. Outside the window we never show the code.
   void onPassKeyNotify(uint32_t key) override {
     if (blekbd::pairingOpen()) {
       pendingPasskey = key;
@@ -143,10 +154,10 @@ void begin(const char *name, bool enable) {
   hid->reportMap((uint8_t *)REPORT_MAP, sizeof REPORT_MAP);
   hid->startServices();
 
-  // Whoever pairs receives everything dictated, so pairing needs the code from our screen.
+  // Whoever pairs receives everything dictated, so pairing needs someone who can see our screen.
   BLESecurity security;
   security.setAuthenticationMode(ESP_LE_AUTH_REQ_SC_MITM_BOND);
-  security.setCapability(ESP_IO_CAP_OUT);
+  security.setCapability(ESP_IO_CAP_IO);  // display plus yes/no buttons
   security.setInitEncryptionKey(ESP_BLE_ENC_KEY_MASK | ESP_BLE_ID_KEY_MASK);
   security.setRespEncryptionKey(ESP_BLE_ENC_KEY_MASK | ESP_BLE_ID_KEY_MASK);
   uint8_t onlyThisAuth = ESP_BLE_ONLY_ACCEPT_SPECIFIED_AUTH_ENABLE;  // refuse "just works" pairing
@@ -221,6 +232,12 @@ void follow() {
   if (!connected()) selectNext();
 }
 uint32_t passkey() { return pendingPasskey; }
+bool needsConfirm() { return awaitingConfirm; }
+
+void confirm(bool yes) {
+  accepted = yes;
+  awaitingConfirm = false;
+}
 bool numLockOn() { return hosts[current].numLock; }
 
 void setBattery(int percent) {
