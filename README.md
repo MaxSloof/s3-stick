@@ -1,0 +1,57 @@
+# StickS3 dictation and voice notes
+
+Firmware for an M5Stack StickS3 (ESP32-S3) with two modes, switched with button B:
+
+- **Keyboard**: hold A, speak, release. The stick shows up as a USB keyboard and types the transcription. This is for a Windows work laptop that has no dictation of its own.
+- **Note**: hold A, speak, release. The audio and its transcript are saved on the server.
+
+The stick sends raw 16 kHz PCM over Wi-Fi to `server/relay.py`. The relay transcribes it with a local audio.cpp server running Parakeet TDT 0.6B v3, which handles mixed Dutch and English.
+
+## Run the server (Mac)
+
+```bash
+audiocpp_server --backend metal --host 127.0.0.1 --port 8080 --task asr --family parakeet_tdt --model-id parakeet --model ~/models/Parakeet-TDT-0.6B-v3-GGUF/parakeet-tdt-0.6b-v3-q8_0.gguf
+```
+
+```bash
+python3 server/relay.py
+```
+
+- The relay listens on `:8787`. Notes go to `notes/YYYY-MM-DD.md`, with denoised Opus audio in `notes/audio/` (this needs `ffmpeg`).
+- Keep audiocpp_server on 127.0.0.1. Only the relay, which checks the token, should be reachable from the LAN.
+
+## Build and flash
+
+| Command | What |
+|---|---|
+| `pio run -e dev -t upload` | Keyboard plus a USB serial port (logs, WAV dump) |
+| `pio run -e work -t upload` | Keyboard only, for the work laptop |
+| `pio test -e native` | Unit tests for the Alt-code text encoding |
+| `uv run tools/receive_wav.py <port>` | Save recordings that the dev build sends over USB to `recordings/` |
+
+- **Flashing:** auto-reset doesn't work. Hold power for about 2 s until the green LED blinks, upload, then single-click power to boot. The stick stays in download mode until you do.
+- **Secrets:** create `include/secrets.h` (gitignored) with `#define STICK_TOKEN "<random string>"`. The firmware and the relay both read it.
+- **Wi-Fi:** on first boot, or when B is held during boot, the stick opens the `StickS3-Setup` access point. Its password and QR code are on the screen. Enter your Wi-Fi network and the server URL, e.g. `http://192.168.55.30:8787`.
+
+## Gotchas
+
+- **Typing on Windows:** non-ASCII characters and the US-International dead keys (`` ' " ` ~ ^ ``) are typed as Alt codes, and the stick turns NumLock on to do it. On a Mac these show up as digits.
+- **Audio noise:** the mic picks up hiss and an electrical whine at about 5.8 and 2.9 kHz, coming from the board. Software can't remove it at the source.
+  - The relay filters the whine out of saved note audio.
+  - Transcription gets the unfiltered audio, because filtering ruined the Dutch transcription.
+- **Recording limits:**
+  - Recordings are capped at 60 s, the size of the PSRAM buffer.
+  - The first 200 ms and last 350 ms are trimmed, to drop the codec start-up and the button click.
+  - A tap on A shorter than 300 ms in Keyboard mode types a test string instead of recording.
+
+## To do
+
+- [ ] Test the `work` build on the Windows laptop: Alt codes, NumLock handling and the US-International layout.
+- [ ] Check whether the 200 ms start trim clips the first syllable. The mic is now always on, so 0–50 ms may be enough.
+- [ ] Stop depending on the Mac's IP address, which changes (it has already gone from .5 to .30). Use an mDNS `.local` name, or move the relay to a fixed server.
+- [ ] Remote access away from home: WireGuard on the stick, or a public relay with TLS.
+- [ ] Save more than one Wi-Fi network (home plus phone hotspot).
+- [ ] Remove the test string typed on a short tap, or put it behind the dev build.
+- [ ] Longer recordings: stream chunks while recording (audio.cpp has `/v1/audio/transcriptions/live`) instead of uploading after release, which removes the 60 s cap.
+- [ ] Recording pipeline for long notes and meetings: see [docs/recording-pipeline.md](docs/recording-pipeline.md).
+- [ ] Fix the `[env:dev]` comment in `platformio.ini`: the serial port does not avoid the button routine for flashing.
