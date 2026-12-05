@@ -366,7 +366,7 @@ void setup()
     runWifiPortal();
   WiFi.mode(WIFI_STA);
   WiFi.begin(); // saved network; connects in the background and reconnects by itself
-  blekbd::begin("StickS3 Keyboard");
+  blekbd::begin("PathosDictator");
   drawScreen(audio ? "Ready" : "No PSRAM!");
 }
 

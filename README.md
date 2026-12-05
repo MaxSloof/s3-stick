@@ -31,7 +31,7 @@ python3 server/relay.py
 
 - **Flashing:** auto-reset doesn't work. Hold power for about 2 s until the green LED blinks, upload, then single-click power to boot. The stick stays in download mode until you do.
 - **Secrets:** create `include/secrets.h` (gitignored) with `#define STICK_TOKEN "<random string>"`. The firmware and the relay both read it.
-- **Bluetooth:** pair "StickS3 Keyboard" and enter the code shown on the stick. A computer on the USB cable takes priority over Bluetooth.
+- **Bluetooth:** pair "PathosDictator" and enter the code shown on the stick. A computer on the USB cable takes priority over Bluetooth.
 - **Wi-Fi:** on first boot, or when B is held during boot, the stick opens the `StickS3-Setup` access point. Its password and QR code are on the screen. Enter your Wi-Fi network and the server URL, e.g. `http://192.168.55.30:8787`.
 
 ## Gotchas
