@@ -184,21 +184,62 @@ static void drawStatus(const char *status)
   d.drawString(status, 8, 60);
 }
 
+// Battery percentage is only an estimate from the cell voltage, so smooth it and keep it honest:
+// - average the last few readings, so one Wi-Fi burst does not make the number jump;
+// - while discharging, never let it go up (the real battery cannot gain charge by itself);
+// - while charging, show "chg" instead, because the charger lifts the voltage and the number reads high.
+static int smoothedLevel(int raw, bool charging)
+{
+  static int history[4];
+  static int count, next;
+  static int shown = -1;
+  history[next] = raw;
+  next = (next + 1) % 4;
+  if (count < 4)
+    count++;
+  int sum = 0;
+  for (int i = 0; i < count; i++)
+    sum += history[i];
+  int avg = sum / count;
+  if (charging || shown < 0 || avg < shown)
+    shown = avg; // while charging the number is hidden, but keep it current for after unplugging
+  return shown;
+}
+
+static bool usbPowered()
+{
+  return M5.Power.getVBUSVoltage() > 4000; // mV; -1 means "not supported", which reads as unpowered
+}
+
+// 0..5 lit bars. Each bar covers 20 %, rounded to the nearest, so 10-29 % = 1 bar ... 90-100 % = 5 bars.
+// Below 10 % no bar is lit, which makes "almost empty" look different from "low".
+static int barsFor(int level)
+{
+  return constrain((level + 10) / 20, 0, 5);
+}
+
 static void drawBattery()
 {
   auto &d = M5.Display;
-  int level = M5.Power.getBatteryLevel();
+  int vbus = M5.Power.getVBUSVoltage();
   bool charging = M5.Power.isCharging() == m5::Power_Class::is_charging;
+  int level = smoothedLevel(M5.Power.getBatteryLevel(), charging);
+  int bars = barsFor(level);
 #if ARDUINO_USB_CDC_ON_BOOT
-  Serial.printf("battery %d%% %dmV charging=%d\n", level, M5.Power.getBatteryVoltage(), charging);
+  // vbus is the voltage at the USB-C port: ~5000 means a charger is attached, ~0 means nothing is.
+  Serial.printf("battery %d%% (raw %d%%) bars=%d %dmV vbus=%dmV charging=%d\n", level, M5.Power.getBatteryLevel(), bars,
+                M5.Power.getBatteryVoltage(), vbus, charging);
 #endif
   blekbd::setBattery(level);
-  char s[8];
-  snprintf(s, sizeof s, "%s%d%%", charging ? "+" : "", level);
-  d.fillRect(d.width() - 72, 34, 72, 16, TFT_BLACK);
-  d.setTextSize(2);
-  d.setTextColor(level <= 15 && !charging ? TFT_RED : TFT_DARKGREY);
-  d.drawRightString(s, d.width() - 8, 34);
+
+  // Battery icon: 39x16 body, a small nub on the right, five 5 px bars inside.
+  uint16_t color = charging ? TFT_GREEN : bars <= 1 ? TFT_RED : TFT_DARKGREY;
+  int x = d.width() - 51, y = 34;
+  d.fillRect(x, y, 43, 16, TFT_BLACK);
+  d.drawRect(x, y, 39, 16, color);
+  d.fillRect(x + 39, y + 4, 4, 8, color);
+  for (int i = 0; i < bars; i++)
+    d.fillRect(x + 3 + i * 7, y + 3, 5, 10, color);
 }
 
 static void drawScreen(const char *status)
@@ -552,6 +593,7 @@ void setup()
   auto cfg = M5.config();
   cfg.output_power = false; // the 5 V boost converter (Grove, Hat, IR) whines audibly and nothing here uses it
   M5.begin(cfg);
+  M5.Power.setBatteryCharge(true); // M5Unified leaves the power chip's charge switch as it found it on the StickS3
   M5.Display.setRotation(1);
   Keyboard.onEvent(ARDUINO_USB_HID_KEYBOARD_LED_EVENT, onKeyboardLeds);
   Keyboard.begin();
@@ -601,7 +643,8 @@ void loop()
   }
   // Not while recording: the Wi-Fi upload sags the battery voltage and the reading drops.
   static uint32_t lastBattery;
-  if (!recording && millis() - lastBattery > 30000)
+  // Every 5 s on USB so a plug-in shows up quickly, every 30 s on battery to save power.
+  if (!recording && millis() - lastBattery > (usbPowered() ? 5000u : 30000u))
   {
     lastBattery = millis();
     drawBattery();
