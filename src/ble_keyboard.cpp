@@ -34,6 +34,8 @@ Host hosts[2];
 int current;
 esp_gatt_if_t gattsIf;
 volatile bool on;
+volatile bool pairing;
+uint32_t pairingSince;
 
 // Advertising stops on every connection; keep it going while a slot is free.
 void advertise() {
@@ -69,12 +71,27 @@ struct ServerEvents : BLEServerCallbacks {
   }
 };
 
+}  // namespace
+
+bool blekbd::pairingOpen() { return pairing && millis() - pairingSince < 60000; }
+
+namespace {
+
 struct SecurityEvents : BLESecurityCallbacks {
   uint32_t onPassKeyRequest() override { return 0; }
   bool onSecurityRequest() override { return true; }
   bool onConfirmPIN(uint32_t) override { return false; }
-  void onPassKeyNotify(uint32_t key) override { pendingPasskey = key; }
+  // Only a new pairing needs a code. Outside the window we never show it, so it cannot succeed.
+  void onPassKeyNotify(uint32_t key) override {
+    if (blekbd::pairingOpen()) {
+      pendingPasskey = key;
+      return;
+    }
+    for (Host &h : hosts)
+      if (h.used && !h.ready) server->disconnect(h.connId);
+  }
   void onAuthenticationComplete(esp_ble_auth_cmpl_t result) override {
+    if (pendingPasskey && result.success) pairing = false;  // one computer per window
     pendingPasskey = 0;
     // After pairing the address can differ from the one that connected (privacy addresses), so
     // fall back to the connection still waiting for this.
@@ -145,6 +162,7 @@ void begin(const char *name, bool enable) {
 void setEnabled(bool enable) {
   on = enable;
   if (on) return advertise();
+  pairing = false;
   BLEDevice::getAdvertising()->stop();
   pendingPasskey = 0;
   for (Host &h : hosts) {
@@ -155,6 +173,13 @@ void setEnabled(bool enable) {
 }
 
 bool enabled() { return on; }
+
+void allowPairing() {
+  pairingSince = millis();
+  pairing = true;
+}
+
+bool full() { return hosts[0].used && hosts[1].used; }
 
 int bonded(uint8_t (*addresses)[6], int max) {
   static esp_ble_bond_dev_t list[CONFIG_BT_SMP_MAX_BONDS];

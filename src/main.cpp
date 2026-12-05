@@ -284,7 +284,7 @@ static uint8_t chosen[6]; // the computer whose page is open
 static bool confirmForget;
 
 static const int MAX_COMPUTERS = 15;
-static const int MAX_ITEMS = MAX_COMPUTERS + 1; // plus the USB row
+static const int MAX_ITEMS = MAX_COMPUTERS + 2; // plus the USB and pairing rows
 
 static const char *layoutName(const uint8_t *address) { return isMacLayout(address) ? "Mac" : "Win"; }
 
@@ -312,6 +312,7 @@ static int menuItems(String *items, uint8_t (*computers)[6])
                layoutName(computers[i]), computers[i][4], computers[i][5]);
       items[n++] = s;
     }
+    items[n++] = "Pair new computer";
     break;
   }
   case menu::COMPUTER:
@@ -387,6 +388,15 @@ static void selectItem()
   case menu::COMPUTERS:
     if (i == 0)
       toggleLayout(nullptr);
+    else if (i == count - 1)
+    {
+      if (!blekbd::enabled())
+        return closeMenu("Bluetooth is off");
+      if (blekbd::full())
+        return closeMenu("Disconnect one");
+      blekbd::allowPairing();
+      return closeMenu("Pairing: 60s");
+    }
     else
     {
       memcpy(chosen, computers[i - 1], sizeof chosen);
@@ -595,6 +605,13 @@ void loop()
   {
     lastBattery = millis();
     drawBattery();
+  }
+  static bool wasPairing;
+  if (blekbd::pairingOpen() != wasPairing && !recording)
+  {
+    wasPairing = !wasPairing;
+    if (!wasPairing)
+      drawScreen("Ready");
   }
   static int shownHosts;
   int hosts = useBluetooth() + 2 * blekbd::count();

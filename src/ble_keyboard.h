@@ -7,6 +7,9 @@ namespace blekbd {
 void begin(const char *name, bool on);
 void setEnabled(bool on);  // off drops all connections and stops advertising
 bool enabled();
+void allowPairing();  // new computers can pair for 60 s; paired ones can always reconnect
+bool pairingOpen();
+bool full();          // both connection slots are taken, so nothing new can connect
 // Two computers can be connected at once; keys go only to the selected one.
 bool connected();    // the selected computer is paired and encrypted, so safe to type into
 int count();         // computers ready to be typed into
