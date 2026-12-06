@@ -174,8 +174,11 @@ static unsigned typeText(const char *utf8)
   return count;
 }
 
+static uint32_t lastActive; // a button press or a new status text restarts the screen-off timer
+
 static void drawStatus(const char *status)
 {
+  lastActive = millis();
   auto &d = M5.Display;
   d.fillRect(0, 60, d.width(), 20, TFT_BLACK);
   d.setTextSize(2);
@@ -637,9 +640,41 @@ void setup()
   drawScreen(audio ? "Ready" : "No PSRAM!");
 }
 
+// Turns the screen off after 20 s without activity on battery. Returns true while a press that only woke it is held.
+static bool updateScreenSleep()
+{
+  static bool off, ignorePress;
+  bool pressed = M5.BtnA.isPressed() || M5.BtnB.isPressed();
+  if (pressed || recording || blekbd::pairingOpen() || blekbd::passkey() || usbPowered())
+  {
+    lastActive = millis();
+    if (off)
+    {
+      off = false;
+      M5.Display.wakeup();
+      delay(5); // the display controller accepts no commands for 5 ms after waking
+      // A starts recording right away; anything else would change something you can't see yet.
+      ignorePress = pressed && !(M5.BtnA.isPressed() && settings.page == menu::CLOSED);
+    }
+  }
+  else if (!off && millis() - lastActive > 20000)
+  {
+    off = true;
+    M5.Display.sleep(); // keeps its image, and drawing still works
+  }
+  bool ignore = ignorePress;
+  ignorePress = ignorePress && pressed; // still ignored in the pass that sees the release, which reports the click
+  return ignore;
+}
+
 void loop()
 {
   M5.update();
+  if (updateScreenSleep())
+  {
+    delay(10);
+    return;
+  }
   if (!recording)
     blekbd::follow();
   if (settings.page != menu::CLOSED)
