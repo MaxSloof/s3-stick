@@ -152,6 +152,8 @@ static unsigned typeText(const char *utf8)
     if (macHost ? cp < 0x80 : !altcode::needsAltCode(cp))
     {
       typeAscii(cp);
+      if (macHost && altcode::needsAltCode(cp))
+        typeAscii(' '); // a dead key on US International - PC: the space makes it a plain character and is not typed itself
     }
     else if (macHost && keys.option)
     {

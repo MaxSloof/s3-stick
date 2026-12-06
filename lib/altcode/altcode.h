@@ -43,7 +43,7 @@ inline bool needsAltCode(uint32_t cp) {
   return cp == '\'' || cp == '"' || cp == '`' || cp == '~' || cp == '^';
 }
 
-// How the Mac US layout types a non-ASCII character: Option (+ Shift) + `option`, then
+// How the Mac US and US International - PC layouts type a non-ASCII character: Option (+ Shift) + `option`, then
 // `then` if that was a dead key. option == 0 means there is no mapping.
 struct MacKeys {
   char option;
