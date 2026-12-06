@@ -43,6 +43,10 @@ class CleanUp(unittest.TestCase):
         self.assertEqual(list(clean_up("The call is at three, no, at four p.m. on Friday.", llm)),
                          ["The call is at 16:00 on Friday."])
 
+    def test_dutch_apostrophes(self):
+        for spoken in ["Ik bedoel half acht s'avonds.", "Ik bedoel half acht ‘s avonds."]:
+            self.assertEqual(list(clean_up(spoken, replies(spoken))), ["Ik bedoel 19:30 's avonds."])
+
 
 class ClockTimes(unittest.TestCase):
     def test_converts(self):

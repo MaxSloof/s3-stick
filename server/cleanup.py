@@ -74,6 +74,11 @@ def words(text: str):
     return re.findall(r"[^\W\d_]+", text.lower())  # no digits: the model may write "five" as 5
 
 
+def fix_apostrophes(text: str) -> str:
+    text = re.sub("[‘’]", "'", text)
+    return re.sub(r"\bs'(?=(ochtends|morgens|middags|avonds|nachts)\b)", "'s ", text)  # Parakeet writes "s'avonds"
+
+
 def clean_up(raw: str, llm=stream_llm):
     """Yields cleaned sentences as soon as each is ready. Never loses text: any problem yields the raw transcript.
 
@@ -90,7 +95,7 @@ def clean_up(raw: str, llm=stream_llm):
             said = words(sentence)
             if sum(w in spoken for w in said) < len(said) * 0.7:
                 raise ValueError(f"not a cleanup: {sentence!r}")
-            yield to_digits(sentence)
+            yield to_digits(fix_apostrophes(sentence))
             started = True
         if started:
             return
