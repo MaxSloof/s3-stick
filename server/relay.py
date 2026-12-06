@@ -1,11 +1,6 @@
 """Receives recordings from the stick, transcribes them with audio.cpp, cleans them up and returns the text.
 
-Start audio.cpp first; it keeps the model loaded (a cold CLI run takes ~10 s):
-  audiocpp_server --backend metal --task asr --family parakeet_tdt --model-id parakeet \
-    --model ~/models/Parakeet-TDT-0.6B-v3-GGUF/parakeet-tdt-0.6b-v3-q8_0.gguf
-Then llama-server for the cleanup (without it you get the raw transcript):
-  llama-server --host 127.0.0.1 --port 8081 -np 1 -c 8192 -m ~/models/gemma-3-4b-it-GGUF/gemma-3-4b-it-Q4_K_M.gguf
-Then: python3 server/relay.py
+Run server/start.sh, which also starts audio.cpp and llama-server.
 """
 import hmac
 import io

@@ -12,18 +12,11 @@ The stick sends raw 16 kHz PCM over Wi-Fi to `server/relay.py`. The relay transc
 ## Run the server (Mac)
 
 ```bash
-audiocpp_server --backend metal --host 127.0.0.1 --port 8080 --task asr --family parakeet_tdt --model-id parakeet --model ~/models/Parakeet-TDT-0.6B-v3-GGUF/parakeet-tdt-0.6b-v3-q8_0.gguf
+server/start.sh
 ```
 
-```bash
-llama-server --host 127.0.0.1 --port 8081 -np 1 -c 8192 -m ~/models/gemma-3-4b-it-GGUF/gemma-3-4b-it-Q4_K_M.gguf
-```
-
-```bash
-python3 server/relay.py
-```
-
-- The LLM is [this file](https://huggingface.co/ggml-org/gemma-3-4b-it-GGUF/blob/main/gemma-3-4b-it-Q4_K_M.gguf) (2.5 GB). Without `llama-server` running, you get the raw transcript.
+- This starts audio.cpp, `llama-server` and the relay, and Ctrl+C stops them. Model servers that already run are reused and left running.
+- The LLM is [this file](https://huggingface.co/ggml-org/gemma-3-4b-it-GGUF/blob/main/gemma-3-4b-it-Q4_K_M.gguf) (2.5 GB). Without it, you get the raw transcript.
 - The cleanup sometimes changes the meaning. The raw transcript is in the relay's log, and below each note that was changed.
 - The relay listens on `:8787`. Notes go to `notes/YYYY-MM-DD.md`, with denoised Opus audio in `notes/audio/` (this needs `ffmpeg`).
 - Keep audiocpp_server and llama-server on 127.0.0.1. Only the relay, which checks the token, should be reachable from the LAN.
