@@ -1,8 +1,10 @@
-"""Receives recordings from the stick, transcribes them with audio.cpp and returns the text.
+"""Receives recordings from the stick, transcribes them with audio.cpp, cleans them up and returns the text.
 
 Start audio.cpp first; it keeps the model loaded (a cold CLI run takes ~10 s):
   audiocpp_server --backend metal --task asr --family parakeet_tdt --model-id parakeet \
     --model ~/models/Parakeet-TDT-0.6B-v3-GGUF/parakeet-tdt-0.6b-v3-q8_0.gguf
+Then llama-server for the cleanup (without it you get the raw transcript):
+  llama-server --host 127.0.0.1 --port 8081 -np 1 -c 8192 -m ~/models/gemma-3-4b-it-GGUF/gemma-3-4b-it-Q4_K_M.gguf
 Then: python3 server/relay.py
 """
 import hmac
@@ -17,6 +19,8 @@ import wave
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
+
+from cleanup import clean_up
 
 ROOT = Path(__file__).resolve().parent.parent
 TOKEN = re.search(r'#define\s+STICK_TOKEN\s+"([^"]+)"', (ROOT / "include/secrets.h").read_text()).group(1)
@@ -86,7 +90,9 @@ class Handler(BaseHTTPRequestHandler):
         size = int(self.headers.get("Content-Length") or 0)
         if not 0 < size <= MAX_BYTES or size % 2:
             return self.reply(400, "bad length")
+        start = time.monotonic()
         pcm = self.rfile.read(size)
+        uploaded = time.monotonic()
 
         if mode == "note":  # keep the audio before transcribing, so a failed transcription loses nothing
             (NOTES / "audio").mkdir(parents=True, exist_ok=True)
@@ -97,14 +103,21 @@ class Handler(BaseHTTPRequestHandler):
             self.log_error("transcription failed: %s", e)
             return self.reply(502, "transcription failed")
 
+        self.log_message("%s: upload %.1fs, transcription %.1fs, raw: %r",
+                         mode, uploaded - start, time.monotonic() - uploaded, text)
+
         if mode == "note":
+            self.reply(200, text)  # the audio is safe, so the stick needn't wait for the cleanup
+            cleaned = " ".join(clean_up(text))
             with open(NOTES / f"{time.strftime('%Y-%m-%d')}.md", "a") as f:
-                f.write(f"- {time.strftime('%H:%M')} {text or '(nothing heard)'} ([audio](audio/{audio.name}))\n")
+                f.write(f"- {time.strftime('%H:%M')} {cleaned or '(nothing heard)'} ([audio](audio/{audio.name}))\n")
+                if cleaned != text:
+                    f.write(f"  - Raw: {text}\n")
         else:
             # One line, plus a space so the next dictation doesn't glue onto this one. A newline would press Enter.
-            text = " ".join(text.split()) + " " if text else ""
-        self.log_message("%s: %r", mode, text)
-        self.reply(200, text)
+            cleaned = "".join(sentence + " " for sentence in clean_up(text))
+            self.log_message("typed: %r", cleaned)
+            self.reply(200, cleaned)
 
 
 print("Relay listening on :8787")
