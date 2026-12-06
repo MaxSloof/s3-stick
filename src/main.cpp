@@ -500,15 +500,31 @@ static void runMenu()
   }
 }
 
-static void typeAndTime(const char *text)
+// Types the server's reply while it is still coming in: HTTPClient writes every piece it receives to this.
+class TypingStream : public Stream
 {
-  drawStatus("Typing...");
-  uint32_t start = millis();
-  unsigned count = typeText(text);
-  char s[24];
-  snprintf(s, sizeof s, "%u ch in %.1fs", count, (millis() - start) / 1000.0f);
-  drawStatus(s);
-}
+public:
+  unsigned count = 0;
+
+  size_t write(const uint8_t *data, size_t size) override
+  {
+    if (!count)
+      drawStatus("Typing...");
+    pending.concat((const char *)data, size);
+    // A piece can end halfway a multi-byte character, so type whole words; the server ends every sentence with a space.
+    int end = pending.lastIndexOf(' ') + 1;
+    count += typeText(pending.substring(0, end).c_str());
+    pending.remove(0, end);
+    return size;
+  }
+  size_t write(uint8_t c) override { return write(&c, 1); }
+  int available() override { return 0; }
+  int read() override { return -1; }
+  int peek() override { return -1; }
+
+private:
+  String pending;
+};
 
 static void startRecording()
 {
@@ -564,7 +580,14 @@ static void stopRecording()
   http.addHeader("Content-Type", "application/octet-stream");
   http.setTimeout(30000);
   int status = http.POST((uint8_t *)(audio + from), (to - from) * sizeof(int16_t));
-  String text = status == 200 ? http.getString() : "";
+  TypingStream typing;
+  uint32_t start = millis();
+  if (status == 200 && mode == KEYBOARD)
+  {
+    int result = http.writeToStream(&typing);
+    if (result < 0)
+      status = result; // the connection was lost halfway, so the typed text is incomplete
+  }
   http.end();
   if (status != 200)
   {
@@ -574,9 +597,11 @@ static void stopRecording()
   }
   if (mode == NOTE)
     return drawStatus("Saved");
-  if (text.isEmpty())
+  if (!typing.count)
     return drawStatus("Nothing heard");
-  typeAndTime(text.c_str());
+  char s[24];
+  snprintf(s, sizeof s, "%u ch in %.1fs", typing.count, (millis() - start) / 1000.0f);
+  drawStatus(s);
 }
 
 void setup()

@@ -7,7 +7,7 @@ Record by holding A while you speak, or tap A to start and press it again to sto
 - **Keyboard**: the stick types the transcription as a USB or Bluetooth keyboard. This is for a Windows work laptop that has no dictation of its own.
 - **Note**: the audio and its transcript are saved on the server.
 
-The stick sends raw 16 kHz PCM over Wi-Fi to `server/relay.py`. The relay transcribes it with a local audio.cpp server running Parakeet TDT 0.6B v3, which handles mixed Dutch and English. A local LLM (Gemma 3 4B) then removes filler words and applies self-corrections ("Tuesday, no, Wednesday").
+The stick sends raw 16 kHz PCM over Wi-Fi to `server/relay.py`. The relay transcribes it with a local audio.cpp server running Parakeet TDT 0.6B v3, which handles mixed Dutch and English. A local LLM (Gemma 3 4B) then removes filler words and applies self-corrections ("Tuesday, no, Wednesday"), and the stick types each sentence as soon as it is ready.
 
 ## Run the server (Mac)
 
@@ -63,6 +63,6 @@ python3 server/relay.py
 - [ ] Stop depending on the Mac's IP address, which changes (it has already gone from .5 to .30). Use an mDNS `.local` name, or move the relay to a fixed server.
 - [ ] Remote access away from home: WireGuard on the stick, or a public relay with TLS.
 - [ ] Save more than one Wi-Fi network (home plus phone hotspot).
-- [ ] Stream audio while recording instead of uploading after release, so transcription runs during the recording and the text arrives right after recording stops. audio.cpp has `/v1/audio/transcriptions/live` for this. It also removes the 60 s cap.
+- [ ] Upload audio while recording instead of after it, if the upload time in the relay's log turns out to matter. Transcription itself takes only 0.1-0.3 s. It could also remove the 60 s cap.
 - [ ] Recording pipeline for long notes and meetings: see [docs/recording-pipeline.md](docs/recording-pipeline.md).
 - [ ] Fix the `[env:dev]` comment in `platformio.ini`: the serial port does not avoid the button routine for flashing.

@@ -72,13 +72,30 @@ def transcribe(wav: bytes) -> str:
 
 
 class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"  # 1.0 has no chunked replies
+
     def reply(self, status: int, text: str):
         data = text.encode()
         self.send_response(status)
         self.send_header("Content-Type", "text/plain; charset=utf-8")
         self.send_header("Content-Length", str(len(data)))
+        self.send_header("Connection", "close")
         self.end_headers()
         self.wfile.write(data)
+
+    def reply_stream(self, sentences):
+        """Sends each sentence when it is ready. Chunked, so the stick can tell a finished reply from a lost connection."""
+        self.send_response(200)
+        self.send_header("Content-Type", "text/plain; charset=utf-8")
+        self.send_header("Transfer-Encoding", "chunked")
+        self.send_header("Connection", "close")
+        self.end_headers()
+        for sentence in sentences:
+            # The space keeps it apart from the next sentence or dictation, and tells the stick the last word is complete.
+            data = (sentence + " ").encode()
+            self.wfile.write(b"%x\r\n%s\r\n" % (len(data), data))
+            self.log_message("typed: %r", sentence)
+        self.wfile.write(b"0\r\n\r\n")
 
     def do_POST(self):
         url = urlparse(self.path)
@@ -114,10 +131,7 @@ class Handler(BaseHTTPRequestHandler):
                 if cleaned != text:
                     f.write(f"  - Raw: {text}\n")
         else:
-            # One line, plus a space so the next dictation doesn't glue onto this one. A newline would press Enter.
-            cleaned = "".join(sentence + " " for sentence in clean_up(text))
-            self.log_message("typed: %r", cleaned)
-            self.reply(200, cleaned)
+            self.reply_stream(clean_up(text))
 
 
 print("Relay listening on :8787")
