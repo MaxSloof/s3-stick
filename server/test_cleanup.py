@@ -3,6 +3,7 @@ import unittest
 
 from cleanup import clean_up
 from clock_times import to_digits
+from file_names import to_code
 
 RAW = "Um, we meet at three, no, at two. Bring the the report."
 
@@ -46,6 +47,35 @@ class CleanUp(unittest.TestCase):
     def test_dutch_apostrophes(self):
         for spoken in ["Ik bedoel half acht s'avonds.", "Ik bedoel half acht ‘s avonds."]:
             self.assertEqual(list(clean_up(spoken, replies(spoken))), ["Ik bedoel 19:30 's avonds."])
+
+
+    def test_file_names_with_or_without_backticks_from_the_llm(self):
+        for reply in ["Open `include/secrets.h`.", "Open include/secrets.h."]:
+            self.assertEqual(list(clean_up("Um, open include slash secrets dot h.", replies(reply))),
+                             ["Open `include/secrets.h`."])
+
+
+class FileNames(unittest.TestCase):
+    def test_converts(self):
+        for spoken, written in [
+            ("include slash secrets dot h", "`include/secrets.h`"),
+            ("Include slash secrets dot H.", "`include/secrets.h`."),
+            ("Open main dot c p p.", "Open `main.cpp`."),
+            ("in de read me dot md", "in de `README.md`"),
+            ("server slash test punt py", "`server/test.py`"),
+            ("source slash ble underscore keyboard dot cpp", "`source/ble_keyboard.cpp`"),
+            ("platformio.ini and src/main.cpp", "`platformio.ini` and `src/main.cpp`"),
+            ("config dot local dot json", "`config.local.json`"),
+            ("main dot c and main dot h", "`main.c` and `main.h`"),
+        ]:
+            self.assertEqual(to_code(spoken), written)
+            self.assertEqual(to_code(written), written)
+
+    def test_leaves_other_text_alone(self):
+        for text in ["Go to google dot com.", "Connect the dots and slash the prices.", "Version 3.5 is out.",
+                     "Washington D.C. is far.", "We use Node.js here.", "Dat is het punt c.", "at four p.m. sharp",
+                     "The secrets file is in the include folder."]:
+            self.assertEqual(to_code(text), text)
 
 
 class ClockTimes(unittest.TestCase):

@@ -22,7 +22,7 @@ In Note mode, the relay saves the audio first and answers right after transcribi
 
 ## 3. Text back (relay to stick, Keyboard mode)
 
-- `llama-server` sends its reply in small pieces while it generates them. `server/cleanup.py` joins them into sentences, checks each one against the words you said, and converts clock times.
+- `llama-server` sends its reply in small pieces while it generates them. `server/cleanup.py` joins them into sentences, checks each one against the words you said, converts clock times, and puts file names between Markdown backticks.
 - `server/relay.py` sends each sentence straight away as an HTTP chunk: its length, then the text. A chunk of length 0 means "done", so the stick can tell a finished reply from a lost connection.
 - `TypingStream` in `src/main.cpp` gets the data as it arrives. It types up to the last space, because a network packet can end halfway through a word or a character like `é`.
 
