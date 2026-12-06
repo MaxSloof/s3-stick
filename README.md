@@ -7,20 +7,19 @@ Record by holding A while you speak, or tap A to start and press it again to sto
 - **Keyboard**: the stick types the transcription as a USB or Bluetooth keyboard. This is for a Windows work laptop that has no dictation of its own.
 - **Note**: the audio and its transcript are saved on the server.
 
-The stick sends raw 16 kHz PCM over Wi-Fi to `server/relay.py`. The relay transcribes it with a local audio.cpp server running Parakeet TDT 0.6B v3, which handles mixed Dutch and English.
+The stick sends raw 16 kHz PCM over Wi-Fi to `server/relay.py`. The relay transcribes it with a local audio.cpp server running Parakeet TDT 0.6B v3, which handles mixed Dutch and English. A local LLM (Gemma 3 4B) then removes filler words and applies self-corrections ("Tuesday, no, Wednesday"), and the stick types each sentence as soon as it is ready. [docs/how-it-works.md](docs/how-it-works.md) explains each step.
 
 ## Run the server (Mac)
 
 ```bash
-audiocpp_server --backend metal --host 127.0.0.1 --port 8080 --task asr --family parakeet_tdt --model-id parakeet --model ~/models/Parakeet-TDT-0.6B-v3-GGUF/parakeet-tdt-0.6b-v3-q8_0.gguf
+server/start.sh
 ```
 
-```bash
-python3 server/relay.py
-```
-
+- This starts audio.cpp, `llama-server` and the relay, and Ctrl+C stops them. Model servers that already run are reused and left running.
+- The LLM is [this file](https://huggingface.co/ggml-org/gemma-3-4b-it-GGUF/blob/main/gemma-3-4b-it-Q4_K_M.gguf) (2.5 GB). Without it, you get the raw transcript.
+- The cleanup sometimes changes the meaning. The raw transcript is in the relay's log, and below each note that was changed.
 - The relay listens on `:8787`. Notes go to `notes/YYYY-MM-DD.md`, with denoised Opus audio in `notes/audio/` (this needs `ffmpeg`).
-- Keep audiocpp_server on 127.0.0.1. Only the relay, which checks the token, should be reachable from the LAN.
+- Keep audiocpp_server and llama-server on 127.0.0.1. Only the relay, which checks the token, should be reachable from the LAN.
 
 ## Build and flash
 
@@ -29,6 +28,7 @@ python3 server/relay.py
 | `pio run -e dev -t upload` | Keyboard plus a USB serial port (logs, WAV dump) |
 | `pio run -e work -t upload` | Keyboard only, for the work laptop |
 | `pio test -e native` | Unit tests for the Alt-code text encoding and menu navigation |
+| `python3 server/test_cleanup.py` | Unit tests for the transcript cleanup |
 | `uv run tools/receive_wav.py <port>` | Save recordings that the dev build sends over USB to `recordings/` |
 
 - **Flashing:** auto-reset doesn't work. Hold power for about 2 s until the green LED blinks, upload, then single-click power to boot. The stick stays in download mode until you do.
@@ -39,7 +39,7 @@ python3 server/relay.py
 
 ## Gotchas
 
-- **Host computer:** set `Win` or `Mac` under Settings > Computers; the stick can't detect it and remembers your choice per Bluetooth computer (and one for USB). `Win` types non-ASCII characters and the US-International dead keys (`` ' " ` ~ ^ ``) as Alt codes, turning NumLock on to do it. `Mac` expects the US layout and types accents and `€` with Option; other characters become `?`.
+- **Host computer:** set `Win` or `Mac` under Settings > Computers; the stick can't detect it and remembers your choice per Bluetooth computer (and one for USB). `Win` types non-ASCII characters and the US-International dead keys (`` ' " ` ~ ^ ``) as Alt codes, turning NumLock on to do it. `Mac` expects the US International - PC layout and types accents and `€` with Option; other characters become `?`. On the plain US layout you get an extra space after each `` ' " ` ~ ^ ``.
 - **5 V output is off:** the boost converter behind it whines audibly, on battery and on USB. For a Grove sensor, a Hat that needs 5 V, or IR, turn it on with `M5.Power.setExtOutput(true)` and expect the whine.
 - **Audio noise:** the mic picks up hiss and an electrical whine at about 5.8 and 2.9 kHz, coming from the board. Software can't remove it at the source.
   - The relay filters the whine out of saved note audio.
@@ -56,6 +56,7 @@ python3 server/relay.py
 - [ ] Stop depending on the Mac's IP address, which changes (it has already gone from .5 to .30). Use an mDNS `.local` name, or move the relay to a fixed server.
 - [ ] Remote access away from home: WireGuard on the stick, or a public relay with TLS.
 - [ ] Save more than one Wi-Fi network (home plus phone hotspot).
-- [ ] Stream audio while recording instead of uploading after release, so transcription runs during the recording and the text arrives right after recording stops. audio.cpp has `/v1/audio/transcriptions/live` for this. It also removes the 60 s cap.
-- [ ] Recording pipeline for long notes and meetings: see [docs/recording-pipeline.md](docs/recording-pipeline.md).
+- [ ] Long notes, part 1: stream the audio while recording, which removes the 60 s cap. See [docs/recording-pipeline.md](docs/recording-pipeline.md#streaming-while-recording).
+- [ ] Long notes, part 2: investigate an offline mode that stores notes on the stick as Opus and uploads them later. See [docs/recording-pipeline.md](docs/recording-pipeline.md#offline-mode-to-investigate).
+- [ ] The rest of the pipeline for long notes and meetings: see [docs/recording-pipeline.md](docs/recording-pipeline.md).
 - [ ] Fix the `[env:dev]` comment in `platformio.ini`: the serial port does not avoid the button routine for flashing.
