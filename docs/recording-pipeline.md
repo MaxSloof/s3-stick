@@ -23,13 +23,21 @@ The stick only ever talks to the receiver. It doesn't know the GPU server or Mis
 
 #### Streaming while recording
 
-Can be built against the current relay first, without the rest of this pipeline.
+Built (Dec 2026) against the current relay, as described in [how-it-works.md](how-it-works.md#2-upload-stick-to-relay). The plan was:
 
 - Send each 100 ms chunk over Wi-Fi while recording; don't upload after the recording ends.
 - Upload from a separate FreeRTOS task. The mic driver has only 200 ms queued, so a Wi-Fi hiccup in the main loop would leave a gap in the recording.
 - Use the PSRAM buffer as a ring between the mic and the upload. At 60 s of raw audio, it also bridges short Wi-Fi drops.
 - Relay changes: accept a body of unknown length, write it to disk as it comes in, and raise the 60 s limit (`MAX_BYTES`).
 - Split long transcripts before the LLM cleanup. Its 8192-token context has to hold the transcript and the cleaned copy, which is enough for roughly 15 minutes of speech (an estimate, not measured).
+
+#### Opus on the stick
+
+Next step after streaming. Research and estimates: [Opus streaming and CPU speed](https://claude.ai/artifact/3cKNE1ksas55BRvWMuhcKZ).
+
+- A fixed-point libopus encodes 16 kHz speech at complexity 0 in about 20% of one core at 240 MHz (published benchmark). Estimated ~60% at 80 MHz, which leaves little room for Wi-Fi, Bluetooth and the screen.
+- Measure it on the stick first: `pio run -e opus-bench -t upload` records 10 s and prints the encoder load at 240, 160 and 80 MHz for complexity 0 to 10.
+- Then: an encoder task between the ring and the upload (20 ms frames, VOIP, 24 kbit/s unless 16 holds up for Dutch), `setCpuFrequencyMhz(160)` only while recording, and a `codec=opus` flag on `/stream` that makes the relay decode to PCM before Parakeet.
 
 #### Offline mode (to investigate)
 

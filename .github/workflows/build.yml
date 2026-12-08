@@ -1,0 +1,26 @@
+# Builds every firmware and runs the unit tests on each push and pull request.
+name: Build
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/cache@v4
+        with:
+          path: ~/.platformio
+          key: pio-${{ hashFiles('platformio.ini') }}
+      - run: pip install platformio
+      # The real token stays on the stick and the Mac; any value builds.
+      - run: mkdir -p include && echo '#define STICK_TOKEN "ci"' > include/secrets.h
+      - run: pio test -e native
+      - run: pio run -e dev -e work -e opus-bench
+      - run: python3 server/test_cleanup.py

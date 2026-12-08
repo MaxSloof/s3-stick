@@ -267,16 +267,31 @@ static void drawScreen(const char *status)
 
 // 16 kHz mono 16-bit is what speech-to-text services expect; 32 KB per second.
 static const uint32_t SAMPLE_RATE = 16000;
-// shortcut: 60 s cap (1.9 MB of the 8 MB PSRAM), raise it when long notes are needed.
-static const size_t MAX_SAMPLES = SAMPLE_RATE * 60;
 static const size_t CHUNK = SAMPLE_RATE / 10;     // the mic driver fills one 100 ms chunk at a time
+// The audio is sent while you speak, so the PSRAM buffer is a ring between the mic and the upload, not a
+// limit on length. It only fills when Wi-Fi can't keep up: it bridges a 3-minute dropout (5.8 MB of 8 MB).
+static const size_t RING_SAMPLES = SAMPLE_RATE * 180; // a whole number of chunks, so a chunk never wraps
+static const size_t SEGMENT = SAMPLE_RATE;            // send once a second of audio is waiting...
+static const size_t MAX_SEGMENT = SAMPLE_RATE * 4;    // ...and at most 4 s per request, when catching up
 static const uint32_t TAP_MS = 300;               // a shorter press keeps recording until the next press
 static const size_t SKIP_START = SAMPLE_RATE / 5; // 200 ms
 // Up to 2 queued chunks (200 ms) keep recording after the stop, so the button click sits ~150-350 ms before the end.
 static const size_t SKIP_END = SAMPLE_RATE * 35 / 100;
 
-static int16_t *audio;
-static size_t queued;
+// Sample counters count from the start of the recording and only grow; a sample's place in the ring is
+// its count % RING_SAMPLES. The main loop writes `ready` and `sendLimit`, the upload task writes `sent`.
+static int16_t *ring;             // PSRAM
+static int16_t *segment;          // PSRAM: one segment copied out of the ring, as HTTPClient needs one block
+static size_t queued;             // handed to the mic driver
+static volatile size_t ready;     // recorded by the mic driver
+static volatile size_t sendLimit; // the upload task may send up to here
+static volatile size_t sent;      // stored by the relay
+static volatile bool streaming;   // a recording is being sent
+static volatile bool stopping;    // the upload task leaves the last part for stopRecording(), which sends it
+static volatile bool drained;     // ...and says when only that part is left
+static volatile uint32_t seq;     // number of the next segment; lets the relay put them in order and drop repeats
+static char recId[17];            // random, names the recording on the relay
+static TaskHandle_t uploader;
 static bool recording;
 static uint32_t recStart;
 
@@ -528,30 +543,131 @@ private:
   String pending;
 };
 
+static String streamUrl(bool final)
+{
+  char query[96];
+  snprintf(query, sizeof query, "/stream?id=%s&seq=%u&mode=%s&final=%d", recId, (unsigned)seq, MODE_PARAMS[mode], final);
+  return serverUrl + query;
+}
+
+// Copies n samples from the ring, starting at sample `from`, into `segment`.
+static void copyFromRing(size_t from, size_t n)
+{
+  for (size_t i = 0; i < n;)
+  {
+    size_t at = (from + i) % RING_SAMPLES;
+    size_t part = min(n - i, RING_SAMPLES - at);
+    memcpy(segment + i, ring + at, part * sizeof(int16_t));
+    i += part;
+  }
+}
+
+// Sends the recording to the relay while it is being made, a segment at a time. It runs as its own task,
+// so a slow or failed request never holds up the main loop, which has to keep the mic driver fed.
+static void uploadTask(void *)
+{
+  HTTPClient http;
+  http.setReuse(true); // one connection for the whole recording, instead of a new one per second
+  http.setConnectTimeout(3000);
+  http.setTimeout(5000);
+  for (;;)
+  {
+    ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(100)); // woken when a chunk is ready, or polls
+    if (!streaming)
+      continue;
+    size_t waiting = sendLimit > sent ? sendLimit - sent : 0;
+    if (stopping && waiting <= MAX_SEGMENT)
+    {
+      drained = true; // the rest goes in the final request, whose reply is the transcript
+      continue;
+    }
+    if (waiting < SEGMENT || WiFi.status() != WL_CONNECTED)
+      continue;
+    size_t n = min(waiting, MAX_SEGMENT);
+    copyFromRing(sent, n);
+    http.begin(streamUrl(false));
+    http.addHeader("Authorization", "Bearer " STICK_TOKEN);
+    http.addHeader("Content-Type", "application/octet-stream");
+    int status = http.POST((uint8_t *)segment, n * sizeof(int16_t));
+    http.end();
+    if (status == 200)
+    {
+      sent += n; // only now may the mic overwrite these samples
+      seq++;
+    }
+    else
+      vTaskDelay(pdMS_TO_TICKS(500)); // the same segment, with the same number, is tried again
+  }
+}
+
 static void startRecording()
 {
-  queued = 0;
-  recording = true;
+  queued = ready = sendLimit = 0;
+  sent = SKIP_START; // the codec's start-up transient is never sent
+  seq = 0;
+  stopping = drained = false;
+  snprintf(recId, sizeof recId, "%08x%08x", (unsigned)esp_random(), (unsigned)esp_random());
+  streaming = recording = true;
   recStart = millis();
   drawStatus("Recording...");
 }
 
-// Keeps both of the driver's request slots filled while recording.
+// Keeps both of the driver's request slots filled while recording, and tells the upload task what's new.
 static void continueRecording()
 {
-  while (M5.Mic.isRecording() < 2 && queued + CHUNK <= MAX_SAMPLES)
+  // A chunk may only overwrite audio that the relay already has.
+  bool full = false;
+  while (M5.Mic.isRecording() < 2 && !(full = queued + CHUNK - sent > RING_SAMPLES))
   {
-    M5.Mic.record(audio + queued, CHUNK, SAMPLE_RATE);
+    M5.Mic.record(ring + queued % RING_SAMPLES, CHUNK, SAMPLE_RATE);
     queued += CHUNK;
+  }
+  // isRecording() is the number of chunks the driver still holds: 1 being filled, maybe 1 waiting.
+  size_t done = queued - M5.Mic.isRecording() * CHUNK;
+  if (done != ready)
+  {
+    ready = done;
+    // Hold back the end, which may be the button click; stopRecording() trims it once the length is known.
+    sendLimit = done > SKIP_END ? done - SKIP_END : 0;
+    xTaskNotifyGive(uploader);
   }
   static uint32_t lastDraw;
   if (millis() - lastDraw > 250)
   {
     lastDraw = millis();
     char s[32];
-    snprintf(s, sizeof s, queued + CHUNK > MAX_SAMPLES ? "Full %.1fs" : "Rec %.1fs", (millis() - recStart) / 1000.0f);
+    float seconds = (millis() - recStart) / 1000.0f, behind = (ready - min((size_t)ready, (size_t)sent)) / float(SAMPLE_RATE);
+    if (full)
+      snprintf(s, sizeof s, "Full %.0fs", seconds);
+    else if (behind > 3) // Wi-Fi is slow or gone; the ring holds the audio meanwhile
+      snprintf(s, sizeof s, "Rec %.0fs, %.0fs wait", seconds, behind);
+    else
+      snprintf(s, sizeof s, "Rec %.1fs", seconds);
     drawStatus(s);
   }
+}
+
+// Waits until the upload task has sent all but the last part. False if Wi-Fi stays away for 8 s.
+static bool waitForUpload()
+{
+  uint32_t lastOnline = millis(), lastDraw = 0;
+  while (!drained)
+  {
+    if (WiFi.status() == WL_CONNECTED)
+      lastOnline = millis();
+    else if (millis() - lastOnline > 8000)
+      return false;
+    if (millis() - lastDraw > 250)
+    {
+      lastDraw = millis();
+      char s[24];
+      snprintf(s, sizeof s, "Sending %.0fs", (sendLimit - min((size_t)sendLimit, (size_t)sent)) / float(SAMPLE_RATE));
+      drawStatus(s);
+    }
+    xTaskNotifyGive(uploader);
+    delay(20);
+  }
+  return true;
 }
 
 static void stopRecording()
@@ -559,29 +675,45 @@ static void stopRecording()
   recording = false;
   while (M5.Mic.isRecording())
     delay(1); // let the last queued chunks finish
+  ready = queued;
   // Skip the codec's power-on transient and the click of the button.
   size_t from = min(queued, SKIP_START), to = queued > from + SKIP_END ? queued - SKIP_END : from;
 #if ARDUINO_USB_CDC_ON_BOOT
-  if (Serial)
-  { // true only while a program on the computer has the port open
+  if (Serial && to <= RING_SAMPLES)
+  { // true only while a program on the computer has the port open; only when the ring hasn't wrapped
     size_t bytes = (to - from) * sizeof(int16_t);
     Serial.printf("WAV %u\n", (unsigned)bytes);
-    Serial.write((const uint8_t *)(audio + from), bytes); // raw little-endian PCM; tools/receive_wav.py adds the header
+    Serial.write((const uint8_t *)(ring + from), bytes); // raw little-endian PCM; tools/receive_wav.py adds the header
   }
 #endif
   if (to == from)
+  {
+    streaming = false;
     return drawStatus("Too short");
-  if (WiFi.status() != WL_CONNECTED)
-    return drawStatus("No Wi-Fi");
+  }
   if (serverUrl.isEmpty())
+  {
+    streaming = false;
     return drawStatus("No server: B+boot");
+  }
+  sendLimit = to;
+  stopping = true;
+  if (!waitForUpload())
+  {
+    streaming = false;
+    return drawStatus("No Wi-Fi"); // the relay keeps what it got, but doesn't transcribe it
+  }
+  size_t last = to - sent; // at most MAX_SEGMENT, possibly 0
+  copyFromRing(sent, last);
   drawStatus("Transcribing...");
   HTTPClient http;
-  http.begin(serverUrl + "/transcribe?mode=" + MODE_PARAMS[mode]);
+  http.begin(streamUrl(true));
   http.addHeader("Authorization", "Bearer " STICK_TOKEN);
   http.addHeader("Content-Type", "application/octet-stream");
-  http.setTimeout(30000);
-  int status = http.POST((uint8_t *)(audio + from), (to - from) * sizeof(int16_t));
+  http.setTimeout(60000); // a long note takes a while to transcribe (the most HTTPClient allows is 65 s)
+  int status = http.POST((uint8_t *)segment, last * sizeof(int16_t));
+  sent = to;
+  streaming = false;
   TypingStream typing;
   uint32_t start = millis();
   if (status == 200 && mode == KEYBOARD)
@@ -622,7 +754,10 @@ void setup()
   // The codec outputs ~0.8 s of zeros after it starts, so it runs from boot instead of per recording.
   M5.Speaker.end(); // mic and speaker share one audio codec and I2S bus
   M5.Mic.begin();
-  audio = (int16_t *)ps_malloc(MAX_SAMPLES * sizeof(int16_t));
+  ring = (int16_t *)ps_malloc(RING_SAMPLES * sizeof(int16_t));
+  segment = (int16_t *)ps_malloc(MAX_SEGMENT * sizeof(int16_t));
+  if (!segment)
+    ring = nullptr;
   prefs.begin("stick");
   serverUrl = prefs.getString("server", "");
   M5.update();
@@ -634,7 +769,9 @@ void setup()
   WiFi.mode(WIFI_STA);
   WiFi.begin(); // saved network; connects in the background and reconnects by itself
   blekbd::begin("PathosDictator", prefs.getBool("bt", true));
-  drawScreen(audio ? "Ready" : "No PSRAM!");
+  // Priority above loop() (1), so sending keeps up while the main loop is busy, e.g. drawing the screen.
+  xTaskCreatePinnedToCore(uploadTask, "upload", 8192, nullptr, 2, &uploader, 1);
+  drawScreen(ring ? "Ready" : "No PSRAM!");
 }
 
 void loop()
@@ -716,7 +853,7 @@ void loop()
     mode = Mode((mode + 1) % MODE_COUNT);
     drawScreen("Ready");
   }
-  if (audio)
+  if (ring)
   {
     // Hold to talk, or tap to start and press again to stop.
     if (M5.BtnA.wasPressed())
