@@ -307,6 +307,7 @@ static volatile bool drained;      // upload task: all but the last part is sent
 static volatile bool resetEncoder; // forget the previous recording
 static volatile bool encoderReady; // encoder task: started and warmed up
 static volatile uint32_t encodeErrors;
+static volatile int lastStatus;    // upload task: the last HTTP status, or a negative error such as -1 for no connection
 static volatile uint32_t seq;      // number of the next segment; lets the relay put them in order and drop repeats
 static char recId[17];             // random, names the recording on the relay
 static TaskHandle_t uploader, encoderTask;
@@ -677,6 +678,7 @@ static void uploadTask(void *)
     http.addHeader("Content-Type", "application/octet-stream");
     int status = http.POST(segment, n);
     http.end();
+    lastStatus = status;
     if (status == 200)
     {
       outSent += n; // only now may the encoder reuse these bytes
@@ -695,7 +697,7 @@ static void startRecording()
   queued = ready = encodeLimit = outWritten = outSent = 0;
   encoded = SKIP_START; // the codec's start-up transient is never encoded
   seq = 0;
-  encodeErrors = 0;
+  encodeErrors = lastStatus = 0;
   stopping = drained = encDone = false;
   resetEncoder = true;
   snprintf(recId, sizeof recId, "%08x%08x", (unsigned)esp_random(), (unsigned)esp_random());
@@ -738,23 +740,38 @@ static void continueRecording()
     if (full)
       snprintf(s, sizeof s, "Full %.0fs", seconds);
     else if (behind > 3) // Wi-Fi is slow or gone; the buffers hold the audio meanwhile
-      snprintf(s, sizeof s, "Rec %.0fs, %.0fs wait", seconds, behind);
+      snprintf(s, sizeof s, "Rec %.0fs, %.0fs wait (%d)", seconds, behind, (int)lastStatus); // why: 200 is fine, -1 no relay
     else
       snprintf(s, sizeof s, "Rec %.1fs", seconds);
     drawStatus(s);
   }
 }
 
-// Waits until the encoder is done and the upload task has sent all but the last part. False if Wi-Fi stays away for 8 s.
-static bool waitForUpload()
+// Waits until the encoder is done and the upload task has sent all but the last part.
+enum WaitResult
 {
-  uint32_t lastOnline = millis(), lastDraw = 0;
+  WAIT_OK,
+  WAIT_NO_WIFI, // Wi-Fi was gone for 8 s
+  WAIT_STALLED  // Wi-Fi is up, but the relay hasn't accepted anything for 10 s (not running, wrong address, refusing)
+};
+
+static WaitResult waitForUpload()
+{
+  uint32_t lastOnline = millis(), lastDraw = 0, lastProgress = millis();
+  size_t seen = outSent;
   while (!drained)
   {
+    if (outSent != seen)
+    {
+      seen = outSent;
+      lastProgress = millis();
+    }
     if (WiFi.status() == WL_CONNECTED)
       lastOnline = millis();
     else if (millis() - lastOnline > 8000)
-      return false;
+      return WAIT_NO_WIFI;
+    if (millis() - lastProgress > 10000)
+      return WAIT_STALLED;
     if (millis() - lastDraw > 250)
     {
       lastDraw = millis();
@@ -766,7 +783,7 @@ static bool waitForUpload()
     xTaskNotifyGive(uploader);
     delay(20);
   }
-  return true;
+  return WAIT_OK;
 }
 
 // Sends the rest of the recording and types or saves the reply. `from` and `to` are the trimmed samples in the ring.
@@ -779,8 +796,16 @@ static void finishRecording(size_t from, size_t to)
   encodeLimit = to;
   __sync_synchronize();
   stopping = true; // after the limit, which is final now
-  if (!waitForUpload())
-    return drawStatus("No Wi-Fi"); // the relay keeps what it got, but doesn't transcribe it
+  // On failure the relay keeps what it got, but doesn't transcribe it.
+  WaitResult waited = waitForUpload();
+  if (waited == WAIT_NO_WIFI)
+    return drawStatus("No Wi-Fi");
+  if (waited == WAIT_STALLED)
+  {
+    char s[24];
+    snprintf(s, sizeof s, "Error %d", (int)lastStatus); // negative = no connection, e.g. relay not running
+    return drawStatus(s);
+  }
   size_t last = outWritten - outSent; // at most SEG_MAX_BYTES, possibly 0
   fromOut(outSent, segment, last);
   drawStatus("Transcribing...");
