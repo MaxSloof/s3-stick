@@ -25,6 +25,12 @@ start() {
   done
 }
 
+# Another app on this Mac may have its own llama-server on :8080 (Toledo did): /health says "ok" there too, and the
+# relay would send the audio to the wrong model and fail with a 501. Only llama-server answers /props, audio.cpp doesn't.
+if curl -sf -m 2 "http://127.0.0.1:8080/props" >/dev/null; then
+  echo "Port 8080 is a llama-server, not Parakeet. Another app is using it; quit that app and run this again."
+  exit 1
+fi
 start audiocpp 8080 audiocpp_server --backend metal --task asr --family parakeet_tdt --model-id parakeet \
   --model ~/models/Parakeet-TDT-0.6B-v3-GGUF/parakeet-tdt-0.6b-v3-q8_0.gguf || exit 1
 start llama 8081 llama-server -np 1 -c 8192 -m ~/models/gemma-3-4b-it-GGUF/gemma-3-4b-it-Q4_K_M.gguf ||

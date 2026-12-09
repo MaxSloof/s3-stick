@@ -41,6 +41,8 @@ server/start.sh
 
 ## Gotchas
 
+- **"Error -1" after a recording** (or "Rec 40s, 12s wait (-1)" while recording) means the stick can't reach the relay: it isn't running, or the server address is wrong. After 10 s of no progress the stick gives up and shows the error code. "No Wi-Fi" means the router is gone. Any other number is the HTTP status the relay answered with.
+- **Port 8080:** another app with its own `llama-server` on 8080 (Toledo does this) makes the relay send your audio to the wrong model. `server/start.sh` refuses to start when something that answers `/props` is on 8080; quit that app first.
 - **Host computer:** set `Win` or `Mac` under Settings > Computers; the stick can't detect it and remembers your choice per Bluetooth computer (and one for USB). `Win` types non-ASCII characters and the US-International dead keys (`` ' " ` ~ ^ ``) as Alt codes, turning NumLock on to do it. `Mac` expects the US International - PC layout and types accents and `€` with Option; other characters become `?`. On the plain US layout you get an extra space after each `` ' " ` ~ ^ ``.
 - **5 V output is off:** the boost converter behind it whines audibly, on battery and on USB. For a Grove sensor, a Hat that needs 5 V, or IR, turn it on with `M5.Power.setExtOutput(true)` and expect the whine.
 - **Audio noise:** the mic picks up hiss and an electrical whine at about 5.8 and 2.9 kHz, coming from the board. Software can't remove it at the source.
