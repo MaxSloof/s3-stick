@@ -9,6 +9,7 @@
 #include <altcode.h>
 #include <menu.h>
 #include <tusb.h>
+#include <esp_sleep.h>
 #include "ble_keyboard.h"
 #include "secrets.h"
 
@@ -879,12 +880,34 @@ void setup()
     runWifiPortal();
   WiFi.mode(WIFI_STA);
   WiFi.begin(); // saved network; connects in the background and reconnects by itself
+  // Modem sleep: the radio sleeps between the router's beacons. MAX skips more of them than the default
+  // (MIN), which saves current when idle at the cost of some latency on the first packet.
+  WiFi.setSleep(WIFI_PS_MAX_MODEM);
   blekbd::begin("PathosDictator", prefs.getBool("bt", true));
   // Priority above loop() (1), so sending keeps up while the main loop is busy, e.g. drawing the screen.
   xTaskCreatePinnedToCore(uploadTask, "upload", 8192, nullptr, 2, &uploader, 1);
   // Core 0 has the Wi-Fi stack, which outranks this task, so the encoder never delays the main loop on core 1.
   xTaskCreatePinnedToCore(encoderMain, "opus", 16384, nullptr, 1, &encoderTask, 0);
   drawScreen(pcm ? "Ready" : "No PSRAM!");
+}
+
+// Deep sleep: the CPU, RAM and radios all power down (about 7 uA for the chip). Pressing A wakes it by
+// restarting the program from setup(), so nothing in memory survives and Bluetooth must reconnect.
+static const uint32_t DEEP_SLEEP_MS = 5UL * 60 * 1000; // idle this long on battery
+static const gpio_num_t BTN_A_PIN = GPIO_NUM_11;       // StickS3 button A; the pin must be an RTC pin to wake from deep sleep
+
+static void goToDeepSleep()
+{
+  M5.Mic.end();
+  M5.Display.sleep();
+  // Wake when A goes low (pressed). The button has an external pull-up, so it idles high.
+  esp_sleep_enable_ext1_wakeup_io(1ULL << BTN_A_PIN, ESP_EXT1_WAKEUP_ANY_LOW);
+  while (M5.BtnA.isPressed()) // sleep is refused if the pin is already low
+  {
+    delay(10);
+    M5.update();
+  }
+  esp_deep_sleep_start();
 }
 
 // Turns the screen off after 20 s without activity on battery. Returns true while a press that only woke it is held.
@@ -909,6 +932,10 @@ static bool updateScreenSleep()
     off = true;
     M5.Display.sleep(); // keeps its image, and drawing still works
   }
+  // Idle a long time on battery with nothing connected over USB: sleep deeply. In Keyboard mode over
+  // Bluetooth the link drops, and re-forms after the next press (a few seconds).
+  if (!usbPowered() && !recording && millis() - lastActive > DEEP_SLEEP_MS)
+    goToDeepSleep();
   bool ignore = ignorePress;
   ignorePress = ignorePress && pressed; // still ignored in the pass that sees the release, which reports the click
   return ignore;
