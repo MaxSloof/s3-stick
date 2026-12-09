@@ -44,6 +44,11 @@ class CleanUp(unittest.TestCase):
         self.assertEqual(list(clean_up("The call is at three, no, at four p.m. on Friday.", llm)),
                          ["The call is at 16:00 on Friday."])
 
+    def test_spoken_or_digit_times_from_the_llm_become_24_hour(self):
+        spoken = "I need to leave at about six thirty this evening."
+        for reply in [spoken, "I need to leave at about 6:30 this evening.", "I need to leave at about 6.30 this evening."]:
+            self.assertEqual(list(clean_up(spoken, replies(reply))), ["I need to leave at about 18:30 this evening."])
+
     def test_dutch_apostrophes(self):
         for spoken in ["Ik bedoel half acht s'avonds.", "Ik bedoel half acht ‘s avonds."]:
             self.assertEqual(list(clean_up(spoken, replies(spoken))), ["Ik bedoel 19:30 's avonds."])
@@ -101,13 +106,28 @@ class ClockTimes(unittest.TestCase):
             ("We close at nine p.m.", "We close at 21:00."),
             ("at twelve a.m. sharp", "at 0:00 sharp"),
             ("three o'clock", "15:00"),
+            ("at about six thirty this evening", "at about 18:30 this evening"),
+            ("six thirty this evening", "18:30 this evening"),
+            ("six-thirty tonight", "18:30 tonight"),
+            ("half past eight in the morning", "8:30 in the morning"),
+            ("at around a quarter past four", "at around 16:15"),
+            ("om ongeveer half zeven", "om ongeveer 18:30"),
+            ("at noon", "at 12:00"),
+            ("twelve noon", "12:00"),
+            ("at midnight", "at 0:00"),
+            ("om middernacht", "om 0:00"),
+            ("at 6:30 this evening", "at 18:30 this evening"),
+            ("around 6.30 tonight", "around 18:30 tonight"),
+            ("We start at 8.15 in the morning.", "We start at 8:15 in the morning."),
+            ("The call is at 4:45 p.m.", "The call is at 16:45."),
         ]:
             self.assertEqual(to_digits(spoken), written)
 
     def test_leaves_other_numbers_alone(self):
         for text in ["Het duurt drie uur.", "een half uur", "half the price", "één voor één", "tien voor twee personen",
                      "five to ten people", "I have two questions.", "om de drie uur", "om 18:30", "anderhalf",
-                     "two amazing days", "look at two options", "at 3.5 percent"]:
+                     "two amazing days", "look at two options", "at 3.5 percent", "at 6:30", "six thirty people",
+                     "the midnight train", "in the afternoon", "at about five", "Python 3.12 tonight"]:
             self.assertEqual(to_digits(text), text)
 
 
