@@ -743,8 +743,16 @@ static void continueRecording()
     float seconds = (millis() - recStart) / 1000.0f, behind = (outWritten - outSent) / float(BYTES_PER_SECOND);
     if (full)
       snprintf(s, sizeof s, "Full %.0fs", seconds);
-    else if (behind > 3) // Wi-Fi is slow or gone; the buffers hold the audio meanwhile
-      snprintf(s, sizeof s, "Rec %.0fs, %.0fs wait (%d)", seconds, behind, (int)lastStatus); // why: 200 is fine, -1 no relay
+    else if (behind > 3) // Wi-Fi or the relay is slow or gone; the buffers hold the audio meanwhile
+    {
+      // 19 characters fit: minutes once it's long, so "Rec 100m, wait 300s" still fits.
+      char total[8];
+      if (seconds < 600)
+        snprintf(total, sizeof total, "%.0fs", seconds);
+      else
+        snprintf(total, sizeof total, "%.0fm", seconds / 60);
+      snprintf(s, sizeof s, "Rec %s, wait %.0fs", total, behind);
+    }
     else
       snprintf(s, sizeof s, "Rec %.1fs", seconds);
     drawStatus(s);
@@ -790,6 +798,18 @@ static WaitResult waitForUpload()
   return WAIT_OK;
 }
 
+// What went wrong with the upload, in words that fit the screen's 19 characters. HTTPClient reports a negative
+// number when it couldn't connect or lost the connection; anything else is the relay's own HTTP status.
+static void showUploadError(int status)
+{
+  char s[24];
+  if (status < 0)
+    snprintf(s, sizeof s, "Relay unreachable");
+  else
+    snprintf(s, sizeof s, "Relay error %d", status);
+  drawStatus(s);
+}
+
 // Sends the rest of the recording and types or saves the reply. `from` and `to` are the trimmed samples in the ring.
 static void finishRecording(size_t from, size_t to)
 {
@@ -805,11 +825,7 @@ static void finishRecording(size_t from, size_t to)
   if (waited == WAIT_NO_WIFI)
     return drawStatus("No Wi-Fi");
   if (waited == WAIT_STALLED)
-  {
-    char s[24];
-    snprintf(s, sizeof s, "Error %d", (int)lastStatus); // negative = no connection, e.g. relay not running
-    return drawStatus(s);
-  }
+    return showUploadError(lastStatus);
   size_t last = outWritten - outSent; // at most SEG_MAX_BYTES, possibly 0
   fromOut(outSent, segment, last);
   drawStatus("Transcribing...");
@@ -830,11 +846,7 @@ static void finishRecording(size_t from, size_t to)
   }
   http.end();
   if (status != 200)
-  {
-    char s[24];
-    snprintf(s, sizeof s, "Error %d", status); // negative = no connection, e.g. relay not running
-    return drawStatus(s);
-  }
+    return showUploadError(status);
   if (mode == NOTE)
     return drawStatus("Saved");
   if (!typing.count)
