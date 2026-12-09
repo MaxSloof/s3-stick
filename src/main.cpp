@@ -5,9 +5,11 @@
 #include <Preferences.h>
 #include <WiFi.h>
 #include <WiFiManager.h>
+#include <opus.h>
 #include <altcode.h>
 #include <menu.h>
 #include <tusb.h>
+#include <esp_sleep.h>
 #include "ble_keyboard.h"
 #include "secrets.h"
 
@@ -174,8 +176,11 @@ static unsigned typeText(const char *utf8)
   return count;
 }
 
+static uint32_t lastActive; // a button press or a new status text restarts the screen-off timer
+
 static void drawStatus(const char *status)
 {
+  lastActive = millis();
   auto &d = M5.Display;
   d.fillRect(0, 60, d.width(), 20, TFT_BLACK);
   d.setTextSize(2);
@@ -267,16 +272,50 @@ static void drawScreen(const char *status)
 
 // 16 kHz mono 16-bit is what speech-to-text services expect; 32 KB per second.
 static const uint32_t SAMPLE_RATE = 16000;
-// shortcut: 60 s cap (1.9 MB of the 8 MB PSRAM), raise it when long notes are needed.
-static const size_t MAX_SAMPLES = SAMPLE_RATE * 60;
-static const size_t CHUNK = SAMPLE_RATE / 10;     // the mic driver fills one 100 ms chunk at a time
+static const size_t CHUNK = SAMPLE_RATE / 10; // the mic driver fills one 100 ms chunk at a time
+static const size_t FRAME = SAMPLE_RATE / 50; // Opus codes 20 ms at a time: 320 samples
 static const uint32_t TAP_MS = 300;               // a shorter press keeps recording until the next press
-static const size_t SKIP_START = SAMPLE_RATE / 5; // 200 ms
+static const size_t SKIP_START = SAMPLE_RATE / 5; // 200 ms, ten whole frames
 // Up to 2 queued chunks (200 ms) keep recording after the stop, so the button click sits ~150-350 ms before the end.
 static const size_t SKIP_END = SAMPLE_RATE * 35 / 100;
 
-static int16_t *audio;
-static size_t queued;
+// The audio goes mic -> PCM ring -> Opus encoder -> byte ring -> upload, each stage in its own task or loop, so a
+// slow Wi-Fi write can never hold up the mic. Both rings only fill when Wi-Fi can't keep up.
+//
+// Measured on the stick (bench/opus_bench.cpp): complexity 2 at 24 kbit/s takes 54% of one core at 160 MHz, 100% at 80 MHz.
+static const int OPUS_BITRATE = 24000;       // bits per second: ~3 KB/s instead of 32 KB/s raw
+static const int OPUS_COMPLEXITY = 2;        // 0..10; higher sounds a little better and needs far more CPU
+static const uint32_t RECORDING_MHZ = 160;   // raised to this while recording, if the CPU runs slower
+static const size_t PCM_SAMPLES = SAMPLE_RATE * 16; // between the mic and the encoder; a whole number of chunks and frames
+static const size_t OUT_BYTES = 1024 * 1024; // encoded audio waiting for Wi-Fi: about 5 minutes
+static const size_t MAX_PACKET = 400;        // an Opus packet at this bitrate is ~60 bytes
+static const size_t SEG_MIN_BYTES = 2048;    // send when this much is waiting (~0.7 s of audio)...
+static const size_t SEG_MAX_BYTES = 8192;    // ...and at most this much per request, when catching up
+static const uint32_t BYTES_PER_SECOND = OPUS_BITRATE / 8 + 100; // packets plus their 2-byte lengths, 50 per second
+
+// Counters count from the start of the recording and only grow; a position in a ring is its count % size.
+// Each is written by one task only; the others just read it.
+static int16_t *pcm;               // PSRAM
+static uint8_t *out;               // PSRAM: [u16 length][packet] repeated; `outWritten` is always between packets
+static uint8_t *segment;           // one request's worth, copied out of `out` because HTTPClient needs one block
+static size_t queued;              // main loop: handed to the mic driver
+static volatile size_t ready;      // main loop: recorded by the mic driver
+static volatile size_t encodeLimit; // main loop: samples the encoder may use (the last 350 ms may hold the button click)
+static volatile size_t encoded;    // encoder: samples used, and no longer needed in the ring
+static volatile size_t outWritten; // encoder
+static volatile size_t outSent;    // upload task: stored by the relay
+static volatile bool streaming;    // a recording is being made or sent
+static volatile bool stopping;     // the recording is over and encodeLimit is final
+static volatile bool encDone;      // encoder: everything up to encodeLimit is encoded
+static volatile bool drained;      // upload task: all but the last part is sent; stopRecording() sends that
+static volatile bool resetEncoder; // forget the previous recording
+static volatile bool encoderReady; // encoder task: started and warmed up
+static volatile uint32_t encodeErrors;
+static volatile int lastStatus;    // upload task: the last HTTP status, or a negative error such as -1 for no connection
+static volatile uint32_t seq;      // number of the next segment; lets the relay put them in order and drop repeats
+static char recId[17];             // random, names the recording on the relay
+static TaskHandle_t uploader, encoderTask;
+static uint32_t idleMhz;           // the clock to go back to after a recording; 0 if it wasn't changed
 static bool recording;
 static uint32_t recStart;
 
@@ -528,60 +567,259 @@ private:
   String pending;
 };
 
+static String streamUrl(bool final)
+{
+  char query[112];
+  snprintf(query, sizeof query, "/stream?id=%s&seq=%u&mode=%s&codec=opus&final=%d", recId, (unsigned)seq, MODE_PARAMS[mode], final);
+  return serverUrl + query;
+}
+
+// Copies bytes into the ring `out`, or back out of it, wrapping at the end.
+static void toOut(size_t at, const uint8_t *from, size_t n)
+{
+  at %= OUT_BYTES;
+  size_t first = min(n, OUT_BYTES - at);
+  memcpy(out + at, from, first);
+  memcpy(out, from + first, n - first);
+}
+
+static void fromOut(size_t at, uint8_t *to, size_t n)
+{
+  at %= OUT_BYTES;
+  size_t first = min(n, OUT_BYTES - at);
+  memcpy(to, out + at, first);
+  memcpy(to + first, out, n - first);
+}
+
+// Turns the mic's PCM into Opus packets, 20 ms at a time, while you speak. It runs on core 0 next to the Wi-Fi
+// stack, below its priority, so the main loop on core 1 stays free to feed the mic.
+static void encoderMain(void *)
+{
+  int error;
+  OpusEncoder *enc = opus_encoder_create(SAMPLE_RATE, 1, OPUS_APPLICATION_VOIP, &error); // VOIP: the speech coder
+  static uint8_t packet[MAX_PACKET];
+  if (enc)
+  {
+    opus_encoder_ctl(enc, OPUS_SET_BITRATE(OPUS_BITRATE));
+    opus_encoder_ctl(enc, OPUS_SET_COMPLEXITY(OPUS_COMPLEXITY));
+    opus_encoder_ctl(enc, OPUS_SET_SIGNAL(OPUS_SIGNAL_VOICE));
+    // The first call makes Opus allocate its 60 KB of scratch memory; do it now, so a memory problem shows at boot.
+    static int16_t silence[FRAME];
+    encoderReady = opus_encode(enc, silence, FRAME, packet, sizeof packet) > 0;
+  }
+  for (;;)
+  {
+    ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(20)); // woken when the mic has more, or polls
+    if (!streaming || !encoderReady)
+      continue;
+    if (resetEncoder)
+    {
+      opus_encoder_ctl(enc, OPUS_RESET_STATE);
+      resetEncoder = false;
+    }
+    bool stop = stopping; // before the limit: the limit is final once `stopping` is set
+    __sync_synchronize();
+    size_t limit = encodeLimit;
+    bool wrote = false;
+    while (encoded + FRAME <= limit && outWritten - outSent + 2 + MAX_PACKET <= OUT_BYTES)
+    {
+      int n = opus_encode(enc, pcm + encoded % PCM_SAMPLES, FRAME, packet, sizeof packet);
+      if (n > 0)
+      {
+        uint8_t length[2] = {uint8_t(n), uint8_t(n >> 8)};
+        toOut(outWritten, length, 2);
+        toOut(outWritten + 2, packet, n);
+        __sync_synchronize(); // the bytes are in place before the upload task can see them
+        outWritten += 2 + n;
+        wrote = true;
+      }
+      else
+        encodeErrors++; // skip this frame rather than get stuck on it
+      encoded += FRAME;
+    }
+    if (wrote)
+      xTaskNotifyGive(uploader);
+    if (stop && encoded + FRAME > limit)
+      encDone = true;
+  }
+}
+
+// Sends the encoded audio to the relay while it is being made, a segment at a time. It runs as its own task,
+// so a slow or failed request never holds up the main loop, which has to keep the mic driver fed.
+static void uploadTask(void *)
+{
+  HTTPClient http;
+  http.setReuse(true); // one connection for the whole recording, instead of a new one per second
+  http.setConnectTimeout(3000);
+  http.setTimeout(5000);
+  uint32_t lastSend = 0;
+  for (;;)
+  {
+    ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(100)); // woken when the encoder has more, or polls
+    if (!streaming)
+      continue;
+    size_t waiting = outWritten - outSent;
+    if (stopping && encDone && waiting <= SEG_MAX_BYTES)
+    {
+      drained = true; // the rest goes in the final request, whose reply is the transcript
+      continue;
+    }
+    if (!waiting || WiFi.status() != WL_CONNECTED)
+      continue;
+    // A second of silence makes tiny packets, so also send what's there once a second.
+    if (waiting < SEG_MIN_BYTES && millis() - lastSend < 1000 && !stopping)
+      continue;
+    size_t n = 0; // whole packets only, so the relay can decode each segment's contents
+    for (uint8_t head[2]; n < waiting; n += 2 + (head[0] | head[1] << 8))
+    {
+      fromOut(outSent + n, head, 2);
+      if (n + 2 + (head[0] | head[1] << 8) > SEG_MAX_BYTES)
+        break;
+    }
+    fromOut(outSent, segment, n);
+    http.begin(streamUrl(false));
+    http.addHeader("Authorization", "Bearer " STICK_TOKEN);
+    http.addHeader("Content-Type", "application/octet-stream");
+    int status = http.POST(segment, n);
+    http.end();
+    lastStatus = status;
+    if (status == 200)
+    {
+      outSent += n; // only now may the encoder reuse these bytes
+      seq++;
+      lastSend = millis();
+    }
+    else
+      vTaskDelay(pdMS_TO_TICKS(500)); // the same segment, with the same number, is tried again
+  }
+}
+
 static void startRecording()
 {
-  queued = 0;
-  recording = true;
+  if (!encoderReady)
+    return drawStatus("Encoder error");
+  queued = ready = encodeLimit = outWritten = outSent = 0;
+  encoded = SKIP_START; // the codec's start-up transient is never encoded
+  seq = 0;
+  encodeErrors = lastStatus = 0;
+  stopping = drained = encDone = false;
+  resetEncoder = true;
+  snprintf(recId, sizeof recId, "%08x%08x", (unsigned)esp_random(), (unsigned)esp_random());
+  // At 80 MHz the encoder can't keep up (100% at complexity 2), so run faster while recording.
+  if (getCpuFrequencyMhz() < RECORDING_MHZ)
+  {
+    idleMhz = getCpuFrequencyMhz();
+    setCpuFrequencyMhz(RECORDING_MHZ);
+  }
+  streaming = recording = true;
   recStart = millis();
   drawStatus("Recording...");
 }
 
-// Keeps both of the driver's request slots filled while recording.
+// Keeps both of the driver's request slots filled while recording, and tells the encoder what's new.
 static void continueRecording()
 {
-  while (M5.Mic.isRecording() < 2 && queued + CHUNK <= MAX_SAMPLES)
+  // A chunk may only overwrite audio that the encoder has already used.
+  bool full = false;
+  while (M5.Mic.isRecording() < 2 && !(full = queued + CHUNK > encoded + PCM_SAMPLES))
   {
-    M5.Mic.record(audio + queued, CHUNK, SAMPLE_RATE);
+    M5.Mic.record(pcm + queued % PCM_SAMPLES, CHUNK, SAMPLE_RATE);
     queued += CHUNK;
+  }
+  // isRecording() is the number of chunks the driver still holds: 1 being filled, maybe 1 waiting.
+  size_t done = queued - M5.Mic.isRecording() * CHUNK;
+  if (done != ready)
+  {
+    ready = done;
+    // Hold back the end, which may be the button click; stopRecording() trims it once the length is known.
+    encodeLimit = done > SKIP_END ? done - SKIP_END : 0;
+    xTaskNotifyGive(encoderTask);
   }
   static uint32_t lastDraw;
   if (millis() - lastDraw > 250)
   {
     lastDraw = millis();
     char s[32];
-    snprintf(s, sizeof s, queued + CHUNK > MAX_SAMPLES ? "Full %.1fs" : "Rec %.1fs", (millis() - recStart) / 1000.0f);
+    float seconds = (millis() - recStart) / 1000.0f, behind = (outWritten - outSent) / float(BYTES_PER_SECOND);
+    if (full)
+      snprintf(s, sizeof s, "Full %.0fs", seconds);
+    else if (behind > 3) // Wi-Fi is slow or gone; the buffers hold the audio meanwhile
+      snprintf(s, sizeof s, "Rec %.0fs, %.0fs wait (%d)", seconds, behind, (int)lastStatus); // why: 200 is fine, -1 no relay
+    else
+      snprintf(s, sizeof s, "Rec %.1fs", seconds);
     drawStatus(s);
   }
 }
 
-static void stopRecording()
+// Waits until the encoder is done and the upload task has sent all but the last part.
+enum WaitResult
 {
-  recording = false;
-  while (M5.Mic.isRecording())
-    delay(1); // let the last queued chunks finish
-  // Skip the codec's power-on transient and the click of the button.
-  size_t from = min(queued, SKIP_START), to = queued > from + SKIP_END ? queued - SKIP_END : from;
-#if ARDUINO_USB_CDC_ON_BOOT
-  if (Serial)
-  { // true only while a program on the computer has the port open
-    size_t bytes = (to - from) * sizeof(int16_t);
-    Serial.printf("WAV %u\n", (unsigned)bytes);
-    Serial.write((const uint8_t *)(audio + from), bytes); // raw little-endian PCM; tools/receive_wav.py adds the header
+  WAIT_OK,
+  WAIT_NO_WIFI, // Wi-Fi was gone for 8 s
+  WAIT_STALLED  // Wi-Fi is up, but the relay hasn't accepted anything for 10 s (not running, wrong address, refusing)
+};
+
+static WaitResult waitForUpload()
+{
+  uint32_t lastOnline = millis(), lastDraw = 0, lastProgress = millis();
+  size_t seen = outSent;
+  while (!drained)
+  {
+    if (outSent != seen)
+    {
+      seen = outSent;
+      lastProgress = millis();
+    }
+    if (WiFi.status() == WL_CONNECTED)
+      lastOnline = millis();
+    else if (millis() - lastOnline > 8000)
+      return WAIT_NO_WIFI;
+    if (millis() - lastProgress > 10000)
+      return WAIT_STALLED;
+    if (millis() - lastDraw > 250)
+    {
+      lastDraw = millis();
+      char s[24];
+      snprintf(s, sizeof s, "Sending %.0fs", (outWritten - outSent) / float(BYTES_PER_SECOND));
+      drawStatus(s);
+    }
+    xTaskNotifyGive(encoderTask);
+    xTaskNotifyGive(uploader);
+    delay(20);
   }
-#endif
-  if (to == from)
+  return WAIT_OK;
+}
+
+// Sends the rest of the recording and types or saves the reply. `from` and `to` are the trimmed samples in the ring.
+static void finishRecording(size_t from, size_t to)
+{
+  if (to - from < FRAME)
     return drawStatus("Too short");
-  if (WiFi.status() != WL_CONNECTED)
-    return drawStatus("No Wi-Fi");
   if (serverUrl.isEmpty())
     return drawStatus("No server: B+boot");
+  encodeLimit = to;
+  __sync_synchronize();
+  stopping = true; // after the limit, which is final now
+  // On failure the relay keeps what it got, but doesn't transcribe it.
+  WaitResult waited = waitForUpload();
+  if (waited == WAIT_NO_WIFI)
+    return drawStatus("No Wi-Fi");
+  if (waited == WAIT_STALLED)
+  {
+    char s[24];
+    snprintf(s, sizeof s, "Error %d", (int)lastStatus); // negative = no connection, e.g. relay not running
+    return drawStatus(s);
+  }
+  size_t last = outWritten - outSent; // at most SEG_MAX_BYTES, possibly 0
+  fromOut(outSent, segment, last);
   drawStatus("Transcribing...");
   HTTPClient http;
-  http.begin(serverUrl + "/transcribe?mode=" + MODE_PARAMS[mode]);
+  http.begin(streamUrl(true));
   http.addHeader("Authorization", "Bearer " STICK_TOKEN);
   http.addHeader("Content-Type", "application/octet-stream");
-  http.setTimeout(30000);
-  int status = http.POST((uint8_t *)(audio + from), (to - from) * sizeof(int16_t));
+  http.setTimeout(60000); // a long note takes a while to transcribe (the most HTTPClient allows is 65 s)
+  int status = http.POST(segment, last);
+  outSent = outWritten;
   TypingStream typing;
   uint32_t start = millis();
   if (status == 200 && mode == KEYBOARD)
@@ -606,6 +844,36 @@ static void stopRecording()
   drawStatus(s);
 }
 
+static void stopRecording()
+{
+  recording = false;
+  while (M5.Mic.isRecording())
+    delay(1); // let the last queued chunks finish
+  ready = queued;
+  // Skip the codec's power-on transient and the click of the button.
+  size_t from = min(queued, SKIP_START), to = queued > from + SKIP_END ? queued - SKIP_END : from;
+#if ARDUINO_USB_CDC_ON_BOOT
+  if (Serial && queued <= PCM_SAMPLES)
+  { // true only while a program on the computer has the port open; only up to 16 s, which is what the ring holds
+    size_t bytes = (to - from) * sizeof(int16_t);
+    Serial.printf("WAV %u\n", (unsigned)bytes);
+    Serial.write((const uint8_t *)(pcm + from), bytes); // raw little-endian PCM; tools/receive_wav.py adds the header
+  }
+#endif
+  finishRecording(from, to);
+  streaming = false;
+#if ARDUINO_USB_CDC_ON_BOOT
+  if (Serial)
+    Serial.printf("Encoder: %u failed frames, %u bytes of its stack never used, %u bytes of internal RAM free\n",
+                  (unsigned)encodeErrors, (unsigned)uxTaskGetStackHighWaterMark(encoderTask), (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
+#endif
+  if (idleMhz)
+  {
+    setCpuFrequencyMhz(idleMhz);
+    idleMhz = 0;
+  }
+}
+
 void setup()
 {
   auto cfg = M5.config();
@@ -622,7 +890,11 @@ void setup()
   // The codec outputs ~0.8 s of zeros after it starts, so it runs from boot instead of per recording.
   M5.Speaker.end(); // mic and speaker share one audio codec and I2S bus
   M5.Mic.begin();
-  audio = (int16_t *)ps_malloc(MAX_SAMPLES * sizeof(int16_t));
+  pcm = (int16_t *)ps_malloc(PCM_SAMPLES * sizeof(int16_t));
+  out = (uint8_t *)ps_malloc(OUT_BYTES);
+  segment = (uint8_t *)ps_malloc(SEG_MAX_BYTES);
+  if (!pcm || !out || !segment)
+    pcm = nullptr;
   prefs.begin("stick");
   serverUrl = prefs.getString("server", "");
   M5.update();
@@ -633,13 +905,75 @@ void setup()
     runWifiPortal();
   WiFi.mode(WIFI_STA);
   WiFi.begin(); // saved network; connects in the background and reconnects by itself
+  // Modem sleep: the radio sleeps between the router's beacons. MAX skips more of them than the default
+  // (MIN), which saves current when idle at the cost of some latency on the first packet.
+  WiFi.setSleep(WIFI_PS_MAX_MODEM);
   blekbd::begin("PathosDictator", prefs.getBool("bt", true));
-  drawScreen(audio ? "Ready" : "No PSRAM!");
+  // Priority above loop() (1), so sending keeps up while the main loop is busy, e.g. drawing the screen.
+  xTaskCreatePinnedToCore(uploadTask, "upload", 8192, nullptr, 2, &uploader, 1);
+  // Core 0 has the Wi-Fi stack, which outranks this task, so the encoder never delays the main loop on core 1.
+  xTaskCreatePinnedToCore(encoderMain, "opus", 16384, nullptr, 1, &encoderTask, 0);
+  drawScreen(pcm ? "Ready" : "No PSRAM!");
+}
+
+// Deep sleep: the CPU, RAM and radios all power down (about 7 uA for the chip). Pressing A wakes it by
+// restarting the program from setup(), so nothing in memory survives and Bluetooth must reconnect.
+static const uint32_t DEEP_SLEEP_MS = 5UL * 60 * 1000; // idle this long on battery
+static const gpio_num_t BTN_A_PIN = GPIO_NUM_11;       // StickS3 button A; the pin must be an RTC pin to wake from deep sleep
+
+static void goToDeepSleep()
+{
+  M5.Mic.end();
+  M5.Display.sleep();
+  // Wake when A goes low (pressed). The button has an external pull-up, so it idles high.
+  esp_sleep_enable_ext1_wakeup(1ULL << BTN_A_PIN, ESP_EXT1_WAKEUP_ANY_LOW);
+  while (M5.BtnA.isPressed()) // sleep is refused if the pin is already low
+  {
+    delay(10);
+    M5.update();
+  }
+  esp_deep_sleep_start();
+}
+
+// Turns the screen off after 20 s without activity on battery. Returns true while a press that only woke it is held.
+static bool updateScreenSleep()
+{
+  static bool off, ignorePress;
+  bool pressed = M5.BtnA.isPressed() || M5.BtnB.isPressed();
+  if (pressed || recording || blekbd::pairingOpen() || blekbd::passkey() || usbPowered())
+  {
+    lastActive = millis();
+    if (off)
+    {
+      off = false;
+      M5.Display.wakeup();
+      delay(5); // the display controller accepts no commands for 5 ms after waking
+      // A starts recording right away; anything else would change something you can't see yet.
+      ignorePress = pressed && !(M5.BtnA.isPressed() && settings.page == menu::CLOSED);
+    }
+  }
+  else if (!off && millis() - lastActive > 20000)
+  {
+    off = true;
+    M5.Display.sleep(); // keeps its image, and drawing still works
+  }
+  // Idle a long time on battery with nothing connected over USB: sleep deeply. In Keyboard mode over
+  // Bluetooth the link drops, and re-forms after the next press (a few seconds).
+  if (!usbPowered() && !recording && millis() - lastActive > DEEP_SLEEP_MS)
+    goToDeepSleep();
+  bool ignore = ignorePress;
+  ignorePress = ignorePress && pressed; // still ignored in the pass that sees the release, which reports the click
+  return ignore;
 }
 
 void loop()
 {
   M5.update();
+  if (updateScreenSleep())
+  {
+    delay(10);
+    return;
+  }
   if (!recording)
     blekbd::follow();
   if (settings.page != menu::CLOSED)
@@ -716,7 +1050,7 @@ void loop()
     mode = Mode((mode + 1) % MODE_COUNT);
     drawScreen("Ready");
   }
-  if (audio)
+  if (pcm)
   {
     // Hold to talk, or tap to start and press again to stop.
     if (M5.BtnA.wasPressed())

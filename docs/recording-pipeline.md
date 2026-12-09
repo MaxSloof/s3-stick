@@ -23,13 +23,29 @@ The stick only ever talks to the receiver. It doesn't know the GPU server or Mis
 
 #### Streaming while recording
 
-Can be built against the current relay first, without the rest of this pipeline.
+Built (Dec 2026) against the current relay, as described in [how-it-works.md](how-it-works.md#2-upload-stick-to-relay). The plan was:
 
 - Send each 100 ms chunk over Wi-Fi while recording; don't upload after the recording ends.
 - Upload from a separate FreeRTOS task. The mic driver has only 200 ms queued, so a Wi-Fi hiccup in the main loop would leave a gap in the recording.
 - Use the PSRAM buffer as a ring between the mic and the upload. At 60 s of raw audio, it also bridges short Wi-Fi drops.
 - Relay changes: accept a body of unknown length, write it to disk as it comes in, and raise the 60 s limit (`MAX_BYTES`).
 - Split long transcripts before the LLM cleanup. Its 8192-token context has to hold the transcript and the cleaned copy, which is enough for roughly 15 minutes of speech (an estimate, not measured).
+
+#### Opus on the stick
+
+Built (Dec 2026): the stream is Opus, as described in [how-it-works.md](how-it-works.md#2-encoding-stick). Research: [Opus streaming and CPU speed](https://claude.ai/artifact/3cKNE1ksas55BRvWMuhcKZ).
+
+Encoder load on the stick, 16 kHz speech, one core (`bench/opus_bench.cpp`, measured 9 Dec 2026):
+
+| Clock | Complexity 0, 24 kbit/s | Complexity 2, 24 kbit/s | Complexity 5 | Complexity 8 or 10 |
+|---|---|---|---|---|
+| 240 MHz | 30% | 38% | 60% | 89% |
+| 160 MHz | 41% | 54% | 86% | 130% |
+| 80 MHz | 74% | 100% | 164% | 254% |
+
+- Chosen: complexity 2, 24 kbit/s, 160 MHz while recording. 16 kbit/s costs the same CPU (29% against 30% at complexity 0), so the choice between them is about transcription quality; see the open question below.
+- The packets are 2-byte length + Opus packet, one per 20 ms. The same format can be written to flash for the offline mode.
+- Not measured yet: battery use while recording, and the encoder next to Bluetooth and a Wi-Fi dropout. The encoder logs failed frames, its unused stack and free internal RAM on the dev build's serial port after each recording.
 
 #### Offline mode (to investigate)
 
@@ -41,7 +57,7 @@ Record notes on the stick without Wi-Fi, store them in flash as Opus, and upload
 - Partition table: needs a custom one. The current table has only 1.5 MB for data, and `large_ffat_8MB.csv` no longer works: its firmware slots are 1.25 MB and the firmware is now 1.9 MB. The stick is flashed over USB, so it doesn't need the second firmware slot: one slot of 2.5 MB leaves about 5.4 MB for recordings.
 
 To find out first:
-- Can the ESP32-S3 encode Opus in real time next to Bluetooth and the screen, and how much flash does the encoder take?
+- How much flash does the encoder take? About 0.65 MB, on top of today's 1.9 MB firmware. It encodes in real time (see above).
 - Does Opus at 12–16 kbit/s hurt the Dutch transcription? Test it on the Mac with existing recordings: encode with `ffmpeg`, then transcribe. Denoising already ruined it once.
 - How does the stick know the time of a note without Wi-Fi?
 - How much battery does it save compared with streaming?

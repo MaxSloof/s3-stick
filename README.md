@@ -7,7 +7,7 @@ Record by holding A while you speak, or tap A to start and press it again to sto
 - **Keyboard**: the stick types the transcription as a USB or Bluetooth keyboard. This is for a Windows work laptop that has no dictation of its own.
 - **Note**: the audio and its transcript are saved on the server.
 
-The stick sends raw 16 kHz PCM over Wi-Fi to `server/relay.py`. The relay transcribes it with a local audio.cpp server running Parakeet TDT 0.6B v3, which handles mixed Dutch and English. A local LLM (Gemma 3 4B) then removes filler words and applies self-corrections ("Tuesday, no, Wednesday"), and the stick types each sentence as soon as it is ready. [docs/how-it-works.md](docs/how-it-works.md) explains each step.
+The stick streams 16 kHz audio, compressed with Opus, over Wi-Fi to `server/relay.py` while you speak. The relay transcribes it with a local audio.cpp server running Parakeet TDT 0.6B v3, which handles mixed Dutch and English. A local LLM (Gemma 3 4B) then removes filler words and applies self-corrections ("Tuesday, no, Wednesday"), and the stick types each sentence as soon as it is ready. [docs/how-it-works.md](docs/how-it-works.md) explains each step.
 
 ## Run the server (Mac)
 
@@ -29,7 +29,9 @@ server/start.sh
 | `pio run -e work -t upload` | Keyboard only, for the work laptop |
 | `pio test -e native` | Unit tests for the Alt-code text encoding and menu navigation |
 | `python3 server/test_cleanup.py` | Unit tests for the transcript cleanup |
-| `uv run tools/receive_wav.py <port>` | Save recordings that the dev build sends over USB to `recordings/` |
+| `python3 server/test_ogg_opus.py` | Tests for decoding the stick's Opus packets (needs `ffmpeg` with libopus) |
+| `uv run tools/receive_wav.py <port>` | Save recordings that the dev build sends over USB to `recordings/` (up to 16 s) |
+| `pio run -e opus-bench -t upload` | Opus encoder benchmark at 240/160/80 MHz; results on the serial monitor ([bench/opus_bench.cpp](bench/opus_bench.cpp)) |
 
 - **Flashing:** auto-reset doesn't work. Hold power for about 2 s until the green LED blinks, upload, then single-click power to boot. The stick stays in download mode until you do.
 - **Secrets:** create `include/secrets.h` (gitignored) with `#define STICK_TOKEN "<random string>"`. The firmware and the relay both read it.
@@ -39,13 +41,16 @@ server/start.sh
 
 ## Gotchas
 
+- **"Error -1" after a recording** (or "Rec 40s, 12s wait (-1)" while recording) means the stick can't reach the relay: it isn't running, or the server address is wrong. After 10 s of no progress the stick gives up and shows the error code. "No Wi-Fi" means the router is gone. Any other number is the HTTP status the relay answered with.
+- **Port 8080:** another app with its own `llama-server` on 8080 (Toledo does this) makes the relay send your audio to the wrong model. `server/start.sh` refuses to start when something that answers `/props` is on 8080; quit that app first.
 - **Host computer:** set `Win` or `Mac` under Settings > Computers; the stick can't detect it and remembers your choice per Bluetooth computer (and one for USB). `Win` types non-ASCII characters and the US-International dead keys (`` ' " ` ~ ^ ``) as Alt codes, turning NumLock on to do it. `Mac` expects the US International - PC layout and types accents and `€` with Option; other characters become `?`. On the plain US layout you get an extra space after each `` ' " ` ~ ^ ``.
 - **5 V output is off:** the boost converter behind it whines audibly, on battery and on USB. For a Grove sensor, a Hat that needs 5 V, or IR, turn it on with `M5.Power.setExtOutput(true)` and expect the whine.
 - **Audio noise:** the mic picks up hiss and an electrical whine at about 5.8 and 2.9 kHz, coming from the board. Software can't remove it at the source.
   - The relay filters the whine out of saved note audio.
   - Transcription gets the unfiltered audio, because filtering ruined the Dutch transcription.
 - **Recording limits:**
-  - Recordings are capped at 60 s, the size of the PSRAM buffer.
+  - Recordings have no length limit while Wi-Fi holds. The audio is sent every second; if Wi-Fi drops, the stick keeps about 5 minutes of audio until it's back ("Rec 40s, 12s wait"), then shows "Full".
+  - While recording the CPU runs at 160 MHz if it was slower, because the Opus encoder needs it.
   - The first 200 ms and last 350 ms are trimmed, to drop the codec start-up and the button click.
   - A press on A shorter than 300 ms counts as a tap.
 
@@ -56,7 +61,9 @@ server/start.sh
 - [ ] Stop depending on the Mac's IP address, which changes (it has already gone from .5 to .30). Use an mDNS `.local` name, or move the relay to a fixed server.
 - [ ] Remote access away from home: WireGuard on the stick, or a public relay with TLS.
 - [ ] Save more than one Wi-Fi network (home plus phone hotspot).
-- [ ] Long notes, part 1: stream the audio while recording, which removes the 60 s cap. See [docs/recording-pipeline.md](docs/recording-pipeline.md#streaming-while-recording).
+- [x] Long notes, part 1: stream the audio while recording, which removes the 60 s cap. See [docs/recording-pipeline.md](docs/recording-pipeline.md#streaming-while-recording).
+- [x] Encode the stream as Opus (24 kbit/s, complexity 2, 160 MHz while recording), from the numbers that `opus-bench` measured. See [docs/recording-pipeline.md](docs/recording-pipeline.md#opus-on-the-stick).
+- [ ] Check that 16 kbit/s Opus doesn't hurt the Dutch transcription, then lower `OPUS_BITRATE`.
 - [ ] Long notes, part 2: investigate an offline mode that stores notes on the stick as Opus and uploads them later. See [docs/recording-pipeline.md](docs/recording-pipeline.md#offline-mode-to-investigate).
 - [ ] The rest of the pipeline for long notes and meetings: see [docs/recording-pipeline.md](docs/recording-pipeline.md).
 - [ ] Fix the `[env:dev]` comment in `platformio.ini`: the serial port does not avoid the button routine for flashing.
