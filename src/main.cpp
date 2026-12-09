@@ -901,7 +901,7 @@ static void goToDeepSleep()
   M5.Mic.end();
   M5.Display.sleep();
   // Wake when A goes low (pressed). The button has an external pull-up, so it idles high.
-  esp_sleep_enable_ext1_wakeup_io(1ULL << BTN_A_PIN, ESP_EXT1_WAKEUP_ANY_LOW);
+  esp_sleep_enable_ext1_wakeup(1ULL << BTN_A_PIN, ESP_EXT1_WAKEUP_ANY_LOW);
   while (M5.BtnA.isPressed()) // sleep is refused if the pin is already low
   {
     delay(10);
