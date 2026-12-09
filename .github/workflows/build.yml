@@ -19,8 +19,10 @@ jobs:
           path: ~/.platformio
           key: pio-${{ hashFiles('platformio.ini') }}
       - run: pip install platformio
+      - run: sudo apt-get update && sudo apt-get install -y ffmpeg # the Opus decoding tests
       # The real token stays on the stick and the Mac; any value builds.
       - run: mkdir -p include && echo '#define STICK_TOKEN "ci"' > include/secrets.h
       - run: pio test -e native
       - run: pio run -e dev -e work -e opus-bench
       - run: python3 server/test_cleanup.py
+      - run: python3 server/test_ogg_opus.py

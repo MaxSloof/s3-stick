@@ -16,6 +16,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
+import ogg_opus
 from cleanup import clean_up
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -24,7 +25,8 @@ ASR_URL = "http://127.0.0.1:8080/v1/audio/transcriptions"
 NOTES = ROOT / "notes"
 SAMPLE_RATE = 16000
 MAX_BYTES = SAMPLE_RATE * 2 * 60  # /transcribe only: the old firmware's 60 s buffer
-MAX_SEGMENT_BYTES = SAMPLE_RATE * 2 * 10  # /stream: the stick sends at most 4 s per request
+MAX_SEGMENT_BYTES = SAMPLE_RATE * 2 * 10  # /stream with raw PCM: the stick sends at most 4 s per request
+MAX_OPUS_SEGMENT_BYTES = 64 * 1024  # with Opus (codec=opus): length-prefixed packets, about 3 KB per second of audio
 # Streamed recordings arrive here a segment at a time, one folder per recording, until the last segment.
 STREAMS = ROOT / "recordings" / "streams"
 STREAM_ID = re.compile(r"[0-9a-f]{8,32}")
@@ -137,13 +139,15 @@ class Handler(BaseHTTPRequestHandler):
         reply, so a lost connection or a relay restart loses nothing the stick was told is safe. The last
         piece (final=1) puts them together and gets the transcript as its reply."""
         rec_id, seq, final = query.get("id", ""), query.get("seq", ""), query.get("final") == "1"
-        if not STREAM_ID.fullmatch(rec_id) or not seq.isdigit() or size % 2 or not 0 <= size <= MAX_SEGMENT_BYTES:
+        opus = query.get("codec") == "opus"  # else raw 16 kHz 16-bit PCM, as the first streaming firmware sends
+        limit = MAX_OPUS_SEGMENT_BYTES if opus else MAX_SEGMENT_BYTES
+        if not STREAM_ID.fullmatch(rec_id) or not seq.isdigit() or (size % 2 and not opus) or not 0 <= size <= limit:
             self.rfile.read(size)  # so the kept-alive connection stays usable
             return self.reply(400, "bad segment", keep_alive=not final)
         data = self.rfile.read(size)
         folder = STREAMS / rec_id
         folder.mkdir(parents=True, exist_ok=True)
-        part = folder / f"{int(seq):06d}.pcm"
+        part = folder / f"{int(seq):06d}.{'opus' if opus else 'pcm'}"
         if not part.exists():  # a repeat: the stick didn't get our reply last time, and sends it again
             tmp = part.with_suffix(".tmp")
             tmp.write_bytes(data)
@@ -151,12 +155,20 @@ class Handler(BaseHTTPRequestHandler):
         if not final:
             return self.reply(200, "ok", keep_alive=True)
 
-        parts = sorted(folder.glob("*.pcm"))
+        parts = sorted(folder.glob("*.opus" if opus else "*.pcm"))
         missing = sorted(set(range(int(seq) + 1)) - {int(p.stem) for p in parts})
         if missing:  # the stick only moves on after an ok, so this means a part was lost on this side
             self.log_error("recording %s is missing segments %s", rec_id, missing)
         pcm = b"".join(p.read_bytes() for p in parts)
-        self.log_message("stream %s: %d segments, %.1fs of audio", rec_id, len(parts), len(pcm) / 2 / SAMPLE_RATE)
+        if opus:  # kept for decoding on a failure, so the audio can be recovered
+            try:
+                pcm = ogg_opus.to_pcm(pcm)
+            except Exception as e:
+                self.log_error("decoding %s failed: %s", rec_id, e)
+                self.reply(502, "decoding failed")
+                return
+        self.log_message("stream %s: %d segments, %.1fs of audio%s", rec_id, len(parts), len(pcm) / 2 / SAMPLE_RATE,
+                         " (Opus)" if opus else "")
         if self.process(query["mode"], pcm, 0.0):
             shutil.rmtree(folder)  # kept when transcription failed, so the audio can be recovered
 
