@@ -41,7 +41,7 @@ server/start.sh
 
 ## Gotchas
 
-- **"Error -1" after a recording** (or "Rec 40s, 12s wait (-1)" while recording) means the stick can't reach the relay: it isn't running, or the server address is wrong. After 10 s of no progress the stick gives up and shows the error code. "No Wi-Fi" means the router is gone. Any other number is the HTTP status the relay answered with.
+- **"Error -1" after a recording** (or "Rec 40s, err -1" while recording) means the stick can't reach the relay: it isn't running, or the server address is wrong. After 10 s of no progress the stick gives up and shows the error code. "No Wi-Fi" means the router is gone. Any other number is the HTTP status the relay answered with.
 - **Port 8080:** another app with its own `llama-server` on 8080 (Toledo does this) makes the relay send your audio to the wrong model. `server/start.sh` refuses to start when something that answers `/props` is on 8080; quit that app first.
 - **Host computer:** set `Win` or `Mac` under Settings > Computers; the stick can't detect it and remembers your choice per Bluetooth computer (and one for USB). `Win` types non-ASCII characters and the US-International dead keys (`` ' " ` ~ ^ ``) as Alt codes, turning NumLock on to do it. `Mac` expects the US International - PC layout and types accents and `€` with Option; other characters become `?`. On the plain US layout you get an extra space after each `` ' " ` ~ ^ ``.
 - **5 V output is off:** the boost converter behind it whines audibly, on battery and on USB. For a Grove sensor, a Hat that needs 5 V, or IR, turn it on with `M5.Power.setExtOutput(true)` and expect the whine.
@@ -49,7 +49,7 @@ server/start.sh
   - The relay filters the whine out of saved note audio.
   - Transcription gets the unfiltered audio, because filtering ruined the Dutch transcription.
 - **Recording limits:**
-  - Recordings have no length limit while Wi-Fi holds. The audio is sent every second; if Wi-Fi drops, the stick keeps about 5 minutes of audio until it's back ("Rec 40s, 12s wait"), then shows "Full".
+  - Recordings have no length limit while Wi-Fi holds. The audio is sent every second; if Wi-Fi drops, the stick keeps about 5 minutes of audio until it's back ("Rec 40s, wait 12s"), then shows "Full".
   - While recording the CPU runs at 160 MHz if it was slower, because the Opus encoder needs it.
   - The first 200 ms and last 350 ms are trimmed, to drop the codec start-up and the button click.
   - A press on A shorter than 300 ms counts as a tap.

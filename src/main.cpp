@@ -744,7 +744,13 @@ static void continueRecording()
     if (full)
       snprintf(s, sizeof s, "Full %.0fs", seconds);
     else if (behind > 3) // Wi-Fi is slow or gone; the buffers hold the audio meanwhile
-      snprintf(s, sizeof s, "Rec %.0fs, %.0fs wait (%d)", seconds, behind, (int)lastStatus); // why: 200 is fine, -1 no relay
+    {
+      // The screen fits 19 characters at this size. 200 is fine, -1 means no relay.
+      if (lastStatus != 200 && lastStatus != 0)
+        snprintf(s, sizeof s, "Rec %.0fs, err %d", seconds, (int)lastStatus);
+      else
+        snprintf(s, sizeof s, "Rec %.0fs, wait %.0fs", seconds, behind);
+    }
     else
       snprintf(s, sizeof s, "Rec %.1fs", seconds);
     drawStatus(s);
