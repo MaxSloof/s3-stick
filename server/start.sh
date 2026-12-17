@@ -1,5 +1,5 @@
 #!/bin/bash
-# Starts audio.cpp, llama-server and the relay. Ctrl+C stops everything this script started.
+# Starts audio.cpp, llama-server, the relay and the notes dashboard. Ctrl+C stops everything this script started.
 cd "$(dirname "$0")" || exit 1
 LOGS=$(mktemp -d)
 trap 'kill $(jobs -p) 2>/dev/null' EXIT
@@ -35,4 +35,11 @@ start audiocpp 8080 audiocpp_server --backend metal --task asr --family parakeet
   --model ~/models/Parakeet-TDT-0.6B-v3-GGUF/parakeet-tdt-0.6b-v3-q8_0.gguf || exit 1
 start llama 8081 llama-server -np 1 -c 8192 -m ~/models/gemma-3-4b-it-GGUF/gemma-3-4b-it-Q4_K_M.gguf ||
   echo "Continuing without cleanup: you get the raw transcript"
+# The dashboard (http://127.0.0.1:8788) runs next to the relay. Speaker separation needs sherpa-onnx; uv provides it
+# without installing anything globally, otherwise pip3 install sherpa-onnx numpy.
+if command -v uv >/dev/null && ! python3 -c "import sherpa_onnx" 2>/dev/null; then
+  uv run --quiet --with sherpa-onnx --with numpy python dashboard.py &
+else
+  python3 dashboard.py &
+fi
 python3 relay.py
