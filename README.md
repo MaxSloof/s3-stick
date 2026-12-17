@@ -5,7 +5,7 @@ Firmware for an M5Stack StickS3 (ESP32-S3) with two modes, switched with a click
 Record by holding A while you speak, or tap A to start and press it again to stop.
 
 - **Keyboard**: the stick types the transcription as a USB or Bluetooth keyboard. This is for a Windows work laptop that has no dictation of its own.
-- **Note**: the audio and its transcript are saved on the server.
+- **Note**: the audio and its transcript are saved on the server, and shown in a web dashboard: play, read, title, categorise, and see who said what.
 
 The stick streams 16 kHz audio, compressed with Opus, over Wi-Fi to `server/relay.py` while you speak. The relay transcribes it with a local audio.cpp server running Parakeet TDT 0.6B v3, which handles mixed Dutch and English. A local LLM (Gemma 3 4B) then removes filler words and applies self-corrections ("Tuesday, no, Wednesday"), and the stick types each sentence as soon as it is ready. [docs/how-it-works.md](docs/how-it-works.md) explains each step.
 
@@ -15,10 +15,11 @@ The stick streams 16 kHz audio, compressed with Opus, over Wi-Fi to `server/rela
 server/start.sh
 ```
 
-- This starts audio.cpp, `llama-server` and the relay, and Ctrl+C stops them. Model servers that already run are reused and left running.
+- This starts audio.cpp, `llama-server`, the relay and the notes dashboard, and Ctrl+C stops them. Model servers that already run are reused and left running.
 - The LLM is [this file](https://huggingface.co/ggml-org/gemma-3-4b-it-GGUF/blob/main/gemma-3-4b-it-Q4_K_M.gguf) (2.5 GB). Without it, you get the raw transcript.
 - The cleanup sometimes changes the meaning. The raw transcript is in the relay's log, and below each note that was changed.
-- The relay listens on `:8787`. Notes go to `notes/YYYY-MM-DD.md`, with denoised Opus audio in `notes/audio/` (this needs `ffmpeg`).
+- The relay listens on `:8787`. Notes go to `notes/notes.db` and `notes/YYYY-MM-DD.md`, with denoised Opus audio in `notes/audio/` (this needs `ffmpeg`), plus the original for transcribing again.
+- The notes dashboard is on <http://127.0.0.1:8788>. For speaker separation, run `server/get_speaker_models.sh` once. [docs/dashboard.md](docs/dashboard.md) explains it, and how to open it to your phone with a password.
 - Keep audiocpp_server and llama-server on 127.0.0.1. Only the relay, which checks the token, should be reachable from the LAN.
 
 ## Build and flash
@@ -29,6 +30,7 @@ server/start.sh
 | `pio run -e work -t upload` | Keyboard only, for the work laptop |
 | `pio test -e native` | Unit tests for the Alt-code text encoding and menu navigation |
 | `python3 server/test_cleanup.py` | Unit tests for the transcript cleanup |
+| `python3 server/test_notes.py` | Unit tests for the notes database, the Markdown import and speaker turns |
 | `python3 server/test_ogg_opus.py` | Tests for decoding the stick's Opus packets (needs `ffmpeg` with libopus) |
 | `uv run tools/receive_wav.py <port>` | Save recordings that the dev build sends over USB to `recordings/` (up to 16 s) |
 | `pio run -e opus-bench -t upload` | Opus encoder benchmark at 240/160/80 MHz; results on the serial monitor ([bench/opus_bench.cpp](bench/opus_bench.cpp)) |
@@ -66,4 +68,6 @@ server/start.sh
 - [ ] Check that 16 kbit/s Opus doesn't hurt the Dutch transcription, then lower `OPUS_BITRATE`.
 - [ ] Long notes, part 2: investigate an offline mode that stores notes on the stick as Opus and uploads them later. See [docs/recording-pipeline.md](docs/recording-pipeline.md#offline-mode-to-investigate).
 - [ ] The rest of the pipeline for long notes and meetings: see [docs/recording-pipeline.md](docs/recording-pipeline.md).
+- [x] A dashboard for the notes, with speaker separation, instead of Speakr. See [docs/dashboard.md](docs/dashboard.md).
+- [ ] Try speaker separation on a real meeting recorded with the stick, and tune `SPEAKER_THRESHOLD` if it splits or merges people.
 - [ ] Fix the `[env:dev]` comment in `platformio.ini`: the serial port does not avoid the button routine for flashing.
