@@ -16,28 +16,41 @@ server/start.sh
 ```
 
 - This starts audio.cpp, `llama-server` and the relay, and Ctrl+C stops them. Model servers that already run are reused and left running.
+- On the first run it installs whatever is missing with Homebrew and downloads the models (3.4 GB) to `~/models/`. audio.cpp builds from source, which takes a few minutes.
 - The LLM is [this file](https://huggingface.co/ggml-org/gemma-3-4b-it-GGUF/blob/main/gemma-3-4b-it-Q4_K_M.gguf) (2.5 GB). Without it, you get the raw transcript.
 - The cleanup sometimes changes the meaning. The raw transcript is in the relay's log, and below each note that was changed.
 - The relay listens on `:8787`. Notes go to `notes/YYYY-MM-DD.md`, with denoised Opus audio in `notes/audio/` (this needs `ffmpeg`).
 - Keep audiocpp_server and llama-server on 127.0.0.1. Only the relay, which checks the token, should be reachable from the LAN.
 
+## Run it on the laptop you dictate into (Windows, no Wi-Fi)
+
+The laptop runs the same relay, and the stick sends the audio over USB or Bluetooth instead of Wi-Fi. `server/bridge.py` passes it on to the relay, and the stick still types the text. The stick's top-right corner shows `USB` or `BLE` when it hears the bridge. Each recording stays on the link it started on.
+
+```powershell
+powershell -ExecutionPolicy Bypass -File server\start.ps1 -Backend vulkan   # or cpu (default), cuda
+```
+
+- On the first run it installs `llama-server`, `ffmpeg` and `uv` with winget, audio.cpp from its GitHub release (into `%LOCALAPPDATA%\audio.cpp\`), and downloads the models (3.4 GB) to `%USERPROFILE%\models\`. It needs the repo's `include/secrets.h`.
+- **USB** needs the stick's serial port: Settings > Serial: On. While the bridge holds the port, the logs and WAV dump are off.
+- **Bluetooth** needs the stick paired with the laptop. If the bridge can't find the link service, remove the stick in Windows' Bluetooth settings and pair it again. Windows can keep the stick's list of services from before this firmware. The bridge only finds the stick while it advertises, which it stops doing while two computers are connected to it.
+
 ## Build and flash
 
 | Command | What |
 |---|---|
-| `pio run -e dev -t upload` | Keyboard plus a USB serial port (logs, WAV dump) |
-| `pio run -e work -t upload` | Keyboard only, for the work laptop |
-| `pio test -e native` | Unit tests for the Alt-code text encoding and menu navigation |
+| `pio run -t upload` | Flash the firmware |
+| `pio test -e native` | Unit tests for the Alt-code text encoding, menu navigation and the bridge's messages |
 | `python3 server/test_cleanup.py` | Unit tests for the transcript cleanup |
+| `python3 server/test_bridge.py` | Tests for the USB/Bluetooth bridge against a fake relay |
 | `python3 server/test_ogg_opus.py` | Tests for decoding the stick's Opus packets (needs `ffmpeg` with libopus) |
-| `uv run tools/receive_wav.py <port>` | Save recordings that the dev build sends over USB to `recordings/` (up to 16 s) |
+| `uv run tools/receive_wav.py <port>` | Save recordings that the stick sends over USB serial to `recordings/` (up to 16 s) |
 | `pio run -e opus-bench -t upload` | Opus encoder benchmark at 240/160/80 MHz; results on the serial monitor ([bench/opus_bench.cpp](bench/opus_bench.cpp)) |
 
 - **Flashing:** auto-reset doesn't work. Hold power for about 2 s until the green LED blinks, upload, then single-click power to boot. The stick stays in download mode until you do.
 - **Secrets:** create `include/secrets.h` (gitignored) with `#define STICK_TOKEN "<random string>"`. The firmware and the relay both read it.
 - **Bluetooth:** choose Settings > Computers > Pair new computer, then within 60 s pair "PathosDictator". If the computer or phone shows the same code as the stick, click A and accept there; if it asks for a code, enter the stick's. Two computers can be connected at once (`BT1`/`BT2`, numbered in the order they connected). A computer on the USB cable takes priority over Bluetooth.
-- **Settings:** hold B. B click moves, A click selects, B hold goes back. Switch computer (selected on opening), manage paired computers and their layout, reconnect Wi-Fi or open its setup, turn Bluetooth off.
-- **Wi-Fi:** on first boot, from the settings screen, or when B is held during boot, the stick opens the `StickS3-Setup` access point. Its password and QR code are on the screen. Enter your Wi-Fi network and the server URL, e.g. `http://192.168.55.30:8787`.
+- **Settings:** hold B. B click moves, A click selects, B hold goes back. Switch computer (selected on opening), manage paired computers and their layout, reconnect Wi-Fi or open its setup, turn Bluetooth off, and turn the USB serial port on (logs, WAV dump, the laptop bridge). Serial is off by default so a locked-down laptop sees only a keyboard. Changing it restarts the stick.
+- **Wi-Fi:** optional, since the laptop bridge doesn't need it. From the settings screen, or when B is held during boot, the stick opens the `StickS3-Setup` access point. Its password and QR code are on the screen. Enter your Wi-Fi network and the server URL, e.g. `http://192.168.55.30:8787`.
 
 ## Gotchas
 
@@ -56,7 +69,7 @@ server/start.sh
 
 ## To do
 
-- [ ] Test the `work` build on the Windows laptop: Alt codes, NumLock handling and the US-International layout, over USB and Bluetooth (the IT policy may block pairing).
+- [ ] Test the stick (Serial: Off) on the Windows laptop: Alt codes, NumLock handling and the US-International layout, over USB and Bluetooth (the IT policy may block pairing).
 - [ ] Check whether the 200 ms start trim clips the first syllable. The mic is now always on, so 0–50 ms may be enough.
 - [ ] Stop depending on the Mac's IP address, which changes (it has already gone from .5 to .30). Use an mDNS `.local` name, or move the relay to a fixed server.
 - [ ] Remote access away from home: WireGuard on the stick, or a public relay with TLS.
@@ -66,4 +79,3 @@ server/start.sh
 - [ ] Check that 16 kbit/s Opus doesn't hurt the Dutch transcription, then lower `OPUS_BITRATE`.
 - [ ] Long notes, part 2: investigate an offline mode that stores notes on the stick as Opus and uploads them later. See [docs/recording-pipeline.md](docs/recording-pipeline.md#offline-mode-to-investigate).
 - [ ] The rest of the pipeline for long notes and meetings: see [docs/recording-pipeline.md](docs/recording-pipeline.md).
-- [ ] Fix the `[env:dev]` comment in `platformio.ini`: the serial port does not avoid the button routine for flashing.
