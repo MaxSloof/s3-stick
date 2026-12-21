@@ -7,6 +7,7 @@
 #define US_KEYBOARD
 #include <HIDKeyboardTypes.h>
 #include <esp_gatt_common_api.h>
+#include <freertos/stream_buffer.h>
 
 namespace {
 
@@ -32,6 +33,7 @@ struct Host {
   esp_bd_addr_t address;
 };
 Host hosts[2];
+volatile int linkConn = -1;  // the computer running server/bridge.py: the last one that wrote to the link
 int current;
 esp_gatt_if_t gattsIf;
 volatile bool on;
@@ -67,6 +69,7 @@ struct ServerEvents : BLEServerCallbacks {
   }
   void onDisconnect(BLEServer *, esp_ble_gatts_cb_param_t *param) override {
     if (Host *h = findByConnId(param->disconnect.conn_id)) h->ready = h->used = false;
+    if (linkConn == param->disconnect.conn_id) linkConn = -1;
     pendingPasskey = 0;
     advertise();
   }
@@ -131,6 +134,25 @@ struct LedReport : BLECharacteristicCallbacks {
   }
 };
 
+// The bridge's byte pipe uses the Nordic UART Service ids, which BLE tools already know: the computer writes
+// to RX and gets TX as notifications.
+const char *LINK_SERVICE = "6e400001-b5a3-f393-e0a9-e50e24dcca9e";
+const char *LINK_RX = "6e400002-b5a3-f393-e0a9-e50e24dcca9e";
+const char *LINK_TX = "6e400003-b5a3-f393-e0a9-e50e24dcca9e";
+BLECharacteristic *linkTx;
+StreamBufferHandle_t linkIn;
+
+struct LinkWrite : BLECharacteristicCallbacks {
+  void onWrite(BLECharacteristic *c, esp_ble_gatts_cb_param_t *param) override {
+    // Only a paired computer: a reply from the bridge gets typed, so a stranger must not be able to send one.
+    Host *h = findByConnId(param->write.conn_id);
+    if (!h || !h->ready) return;
+    linkConn = param->write.conn_id;
+    std::string v = c->getValue();
+    xStreamBufferSend(linkIn, v.data(), v.size(), 0);  // the bridge sends little (text), so this never fills up
+  }
+};
+
 }  // namespace
 
 namespace blekbd {
@@ -153,6 +175,19 @@ void begin(const char *name, bool enable) {
   hid->hidInfo(0x00, 0x01);
   hid->reportMap((uint8_t *)REPORT_MAP, sizeof REPORT_MAP);
   hid->startServices();
+
+  linkIn = xStreamBufferCreate(4096, 1);
+  BLEService *link = server->createService(LINK_SERVICE);
+  BLECharacteristic *rx = link->createCharacteristic(
+      LINK_RX, BLECharacteristic::PROPERTY_WRITE | BLECharacteristic::PROPERTY_WRITE_NR);
+  rx->setAccessPermissions(ESP_GATT_PERM_WRITE_ENC_MITM);  // paired computers only
+  rx->setCallbacks(new LinkWrite);
+  linkTx = link->createCharacteristic(LINK_TX, BLECharacteristic::PROPERTY_NOTIFY);
+  BLE2902 *subscribe = new BLE2902;
+  subscribe->setAccessPermissions(ESP_GATT_PERM_READ_ENC_MITM | ESP_GATT_PERM_WRITE_ENC_MITM);
+  linkTx->addDescriptor(subscribe);
+  link->start();
+  BLEDevice::setMTU(247);  // a bigger packet: 244 bytes of audio per notification instead of 20
 
   // Whoever pairs receives everything dictated, so pairing needs someone who can see our screen.
   BLESecurity security;
@@ -253,6 +288,29 @@ void send(const uint8_t report[8]) {
   esp_ble_gatts_send_indicate(gattsIf, connId, input->getHandle(), 8, (uint8_t *)report, false);
   // shortcut: up to ~125 characters/s, because the queue count lags behind notify(); raise if text drops.
   delay(4);
+}
+
+size_t linkRead(uint8_t *to, size_t max, uint32_t waitMs) {
+  return xStreamBufferReceive(linkIn, to, max, pdMS_TO_TICKS(waitMs));
+}
+
+bool linkWrite(const uint8_t *data, size_t size) {
+  int connId = linkConn;
+  if (connId < 0) return false;
+  // A notification carries the MTU minus its 3-byte header; 23 is the smallest MTU there is.
+  size_t piece = max<int>(server->getPeerMTU(connId), 23) - 3;
+  for (size_t at = 0; at < size; at += piece) {
+    // Wait for room in the radio queue, as send() does; a notification sent while it is full is lost.
+    for (int i = 0; !esp_ble_get_cur_sendable_packets_num(connId); i++) {
+      if (i == 1000 || linkConn != connId) return false;  // 1 s, or the computer went away
+      delay(1);
+    }
+    uint16_t n = min(piece, size - at);
+    if (esp_ble_gatts_send_indicate(gattsIf, connId, linkTx->getHandle(), n, (uint8_t *)data + at, false) != ESP_OK)
+      return false;
+    delay(4);  // the queue count lags behind, as in send(); still 5 KB/s at the smallest MTU, audio needs 3
+  }
+  return true;
 }
 
 bool lookup(char c, uint8_t &modifiers, uint8_t &usage) {

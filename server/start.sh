@@ -25,6 +25,27 @@ start() {
   done
 }
 
+# need <command> <formula>: installs the Homebrew formula when the command is missing.
+need() {
+  command -v "$1" >/dev/null || brew install "$2"
+}
+
+# model <path> <url>: downloads the model on the first run. The .part file lets an interrupted download resume.
+model() {
+  [ -f "$1" ] && return
+  echo "Downloading $(basename "$1")"
+  mkdir -p "$(dirname "$1")"
+  curl -fL -C - --progress-bar -o "$1.part" "$2" && mv "$1.part" "$1"
+}
+
+PARAKEET=~/models/Parakeet-TDT-0.6B-v3-GGUF/parakeet-tdt-0.6b-v3-q8_0.gguf
+GEMMA=~/models/gemma-3-4b-it-GGUF/gemma-3-4b-it-Q4_K_M.gguf
+need audiocpp_server 0xshug0/audio-cpp/audio-cpp || exit 1
+need llama-server llama.cpp || exit 1
+need ffmpeg ffmpeg || exit 1
+model "$PARAKEET" https://huggingface.co/audio-cpp/audio.cpp-gguf/resolve/main/Parakeet-TDT-0.6B-v3-GGUF/parakeet-tdt-0.6b-v3-q8_0.gguf || exit 1
+model "$GEMMA" https://huggingface.co/ggml-org/gemma-3-4b-it-GGUF/resolve/main/gemma-3-4b-it-Q4_K_M.gguf
+
 # Another app on this Mac may have its own llama-server on :8080 (Toledo did): /health says "ok" there too, and the
 # relay would send the audio to the wrong model and fail with a 501. Only llama-server answers /props, audio.cpp doesn't.
 if curl -sf -m 2 "http://127.0.0.1:8080/props" >/dev/null; then
@@ -32,7 +53,7 @@ if curl -sf -m 2 "http://127.0.0.1:8080/props" >/dev/null; then
   exit 1
 fi
 start audiocpp 8080 audiocpp_server --backend metal --task asr --family parakeet_tdt --model-id parakeet \
-  --model ~/models/Parakeet-TDT-0.6B-v3-GGUF/parakeet-tdt-0.6b-v3-q8_0.gguf || exit 1
-start llama 8081 llama-server -np 1 -c 8192 -m ~/models/gemma-3-4b-it-GGUF/gemma-3-4b-it-Q4_K_M.gguf ||
+  --model "$PARAKEET" || exit 1
+start llama 8081 llama-server -np 1 -c 8192 -m "$GEMMA" ||
   echo "Continuing without cleanup: you get the raw transcript"
 python3 relay.py

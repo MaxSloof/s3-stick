@@ -1,7 +1,7 @@
 # /// script
 # dependencies = ["pyserial"]
 # ///
-"""Saves every recording the stick (dev build) sends over USB serial as a WAV file.
+"""Saves every recording the stick sends (Settings > Serial: On) over USB serial as a WAV file.
 
 Usage: uv run tools/receive_wav.py [port]
 """

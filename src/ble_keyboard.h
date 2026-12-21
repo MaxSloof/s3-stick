@@ -1,4 +1,5 @@
 #pragma once
+#include <stddef.h>
 #include <stdint.h>
 
 // Bluetooth LE keyboard (HID over GATT). Separate from main.cpp because the BLE and USB
@@ -28,4 +29,7 @@ bool numLockOn();
 void setBattery(int percent);  // shown in the host's Bluetooth settings
 void send(const uint8_t report[8]);  // modifiers, reserved, 6 key usage ids
 bool lookup(char c, uint8_t &modifiers, uint8_t &usage);  // US layout
+// A byte pipe to server/bridge.py on a paired computer (a Nordic UART-style service next to the keyboard).
+size_t linkRead(uint8_t *to, size_t max, uint32_t waitMs);  // what the bridge wrote; waits up to waitMs for it
+bool linkWrite(const uint8_t *data, size_t size);          // to the computer that last wrote to us
 }

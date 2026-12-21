@@ -45,7 +45,7 @@ Encoder load on the stick, 16 kHz speech, one core (`bench/opus_bench.cpp`, meas
 
 - Chosen: complexity 2, 24 kbit/s, 160 MHz while recording. 16 kbit/s costs the same CPU (29% against 30% at complexity 0), so the choice between them is about transcription quality; see the open question below.
 - The packets are 2-byte length + Opus packet, one per 20 ms. The same format can be written to flash for the offline mode.
-- Not measured yet: battery use while recording, and the encoder next to Bluetooth and a Wi-Fi dropout. The encoder logs failed frames, its unused stack and free internal RAM on the dev build's serial port after each recording.
+- Not measured yet: battery use while recording, and the encoder next to Bluetooth and a Wi-Fi dropout. The encoder logs failed frames, its unused stack and free internal RAM on the serial port after each recording.
 
 #### Offline mode (to investigate)
 

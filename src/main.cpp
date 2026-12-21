@@ -7,6 +7,8 @@
 #include <WiFiManager.h>
 #include <opus.h>
 #include <altcode.h>
+#include <bridge.h>
+#include <freertos/stream_buffer.h>
 #include <menu.h>
 #include <tusb.h>
 #include <esp_sleep.h>
@@ -14,6 +16,9 @@
 #include "secrets.h"
 
 USBHIDKeyboard Keyboard;
+// A USB serial port next to the keyboard, for logs, the WAV dump and the bridge.
+// Off unless turned on in the settings: a locked-down work laptop may flag or block a new serial (COM) port.
+static USBCDC *usbSerial;
 static Preferences prefs;
 
 enum Mode
@@ -40,6 +45,30 @@ static void onKeyboardLeds(void *, esp_event_base_t, int32_t, void *data)
 
 // A USB host wins; Bluetooth is used when the stick runs on battery or a plain charger.
 static bool useBluetooth() { return !tud_ready() && blekbd::connected(); }
+
+// A computer that runs the relay itself can take the recordings over USB serial or Bluetooth instead of Wi-Fi:
+// server/bridge.py on it says "HI" every second and forwards our requests to its relay.
+enum Link
+{
+  LINK_WIFI,
+  LINK_USB, // only with the USB serial port turned on
+  LINK_BLE
+};
+static volatile uint32_t heardUsb, heardBle; // millis() of the bridge's last "HI" on each, 0 for never
+
+static bool heard(uint32_t at) { return at && millis() - at < 3000; }
+
+static Link currentLink()
+{
+  if (heard(heardUsb))
+    return LINK_USB;
+  return heard(heardBle) ? LINK_BLE : LINK_WIFI;
+}
+
+static bool reachable(Link link) { return heard(link == LINK_USB ? heardUsb : heardBle); }
+
+// Logs go to the serial port while a program has it open, but not to the bridge: they would garble its messages.
+static bool canLog() { return usbSerial && *usbSerial && !heard(heardUsb); }
 
 // A keyboard can't ask what it types into, so Mac/Win is set by hand (settings screen) and saved
 // per Bluetooth computer. "mac" is the USB setting (no address) and the default for a new computer.
@@ -229,11 +258,10 @@ static void drawBattery()
   bool charging = M5.Power.isCharging() == m5::Power_Class::is_charging;
   int level = smoothedLevel(M5.Power.getBatteryLevel(), charging);
   int bars = barsFor(level);
-#if ARDUINO_USB_CDC_ON_BOOT
   // vbus is the voltage at the USB-C port: ~5000 means a charger is attached, ~0 means nothing is.
-  Serial.printf("battery %d%% (raw %d%%) bars=%d %dmV vbus=%dmV charging=%d\n", level, M5.Power.getBatteryLevel(), bars,
-                M5.Power.getBatteryVoltage(), vbus, charging);
-#endif
+  if (canLog())
+    usbSerial->printf("battery %d%% (raw %d%%) bars=%d %dmV vbus=%dmV charging=%d\n", level, M5.Power.getBatteryLevel(), bars,
+                      M5.Power.getBatteryVoltage(), vbus, charging);
   blekbd::setBattery(level);
 
   // Battery icon: 39x16 body, a small nub on the right, five 5 px bars inside.
@@ -256,9 +284,9 @@ static void drawScreen(const char *status)
   d.setTextSize(2);
   d.setTextColor(TFT_DARKGREY);
   d.drawString("A:rec  B:mode/menu", 8, d.height() - 24);
-  bool online = WiFi.status() == WL_CONNECTED;
+  bool online = currentLink() != LINK_WIFI || WiFi.status() == WL_CONNECTED;
   d.setTextColor(online ? TFT_GREEN : TFT_RED);
-  d.drawString(online ? "WiFi" : "----", d.width() - 56, 8);
+  d.drawString(currentLink() == LINK_USB ? "USB" : currentLink() == LINK_BLE ? "BLE" : online ? "WiFi" : "----", d.width() - 56, 8);
   d.setTextColor(TFT_DARKGREY);
   d.drawString(isMacHost() ? "Mac" : "Win", 48, 34);
   drawBattery();
@@ -313,6 +341,7 @@ static volatile bool encoderReady; // encoder task: started and warmed up
 static volatile uint32_t encodeErrors;
 static volatile int lastStatus;    // upload task: the last HTTP status, or a negative error such as -1 for no connection
 static volatile uint32_t seq;      // number of the next segment; lets the relay put them in order and drop repeats
+static volatile Link recLink;      // how this recording goes to the relay; fixed, so all segments reach the same one
 static char recId[17];             // random, names the recording on the relay
 static TaskHandle_t uploader, encoderTask;
 static uint32_t idleMhz;           // the clock to go back to after a recording; 0 if it wasn't changed
@@ -321,6 +350,7 @@ static uint32_t recStart;
 
 // Wi-Fi credentials live in the ESP32's own Wi-Fi storage; the server URL in our NVS namespace.
 static String serverUrl;
+static bool wifiSetUp; // a network and a server address are saved; without them the stick only uses the bridge
 static const char *AP_SSID = "StickS3-Setup";
 
 // Blocks while the stick runs its own access point with a setup page (captive portal).
@@ -378,6 +408,7 @@ static int menuItems(String *items, uint8_t (*computers)[6])
     items[n++] = "Computers";
     items[n++] = "Wi-Fi";
     items[n++] = String("Bluetooth: ") + (blekbd::enabled() ? "On" : "Off");
+    items[n++] = String("Serial: ") + (usbSerial ? "On" : "Off");
     break;
   case menu::COMPUTERS:
   {
@@ -462,6 +493,12 @@ static void selectItem()
     {
       blekbd::setEnabled(!blekbd::enabled());
       prefs.putBool("bt", blekbd::enabled());
+    }
+    if (i == 4)
+    {
+      // The computer reads which ports the stick has only when it connects, so restart to show it the change.
+      prefs.putBool("serial", usbSerial == nullptr);
+      ESP.restart();
     }
     break;
   case menu::COMPUTERS:
@@ -567,11 +604,88 @@ private:
   String pending;
 };
 
-static String streamUrl(bool final)
+// The relay's path for the next segment; Wi-Fi puts the server address in front, the bridge its own relay's.
+static String streamPath(bool final)
 {
   char query[112];
   snprintf(query, sizeof query, "/stream?id=%s&seq=%u&mode=%s&codec=opus&final=%d", recId, (unsigned)seq, MODE_PARAMS[mode], final);
-  return serverUrl + query;
+  return query;
+}
+
+// --- The bridge: the same requests over USB serial or Bluetooth (lib/bridge/bridge.h has the messages) ---
+
+static volatile unsigned requestNo; // the request waiting for its reply
+static volatile bool replyEnded;
+static volatile int replyStatus;
+static StreamBufferHandle_t replyBody; // the reply's text, from linkTask to bridgePost
+// The bridge sends text faster than the stick types it, and nothing holds it back as TCP does over Wi-Fi, so this
+// holds a whole reply: about 10,000 words.
+static const size_t REPLY_BYTES = 64 * 1024;
+
+static void readFromBridge(bridge::Parser &parser, volatile uint32_t &heardAt, const uint8_t *data, size_t n)
+{
+  for (size_t i = 0; i < n; i++)
+  {
+    bridge::Parser::Event e = parser.feed(data[i]);
+    if (e == bridge::Parser::HELLO)
+      heardAt = millis();
+    else if (e == bridge::Parser::BYTE && parser.no == requestNo)
+      xStreamBufferSend(replyBody, &data[i], 1, pdMS_TO_TICKS(1000)); // still full by then: nobody is reading anymore
+    else if (e == bridge::Parser::END && parser.no == requestNo)
+    {
+      replyStatus = parser.status;
+      __sync_synchronize(); // the status is in place before bridgePost sees the end
+      replyEnded = true;
+    }
+  }
+}
+
+// Reads both links all the time, so the "HI"s keep coming in between requests.
+static void linkTask(void *)
+{
+  static bridge::Parser usb, ble;
+  static uint8_t buf[256];
+  for (;;)
+  {
+    while (int n = usbSerial ? min(usbSerial->available(), (int)sizeof buf) : 0)
+      readFromBridge(usb, heardUsb, buf, usbSerial->read(buf, n));
+    readFromBridge(ble, heardBle, buf, blekbd::linkRead(buf, sizeof buf, 10)); // also paces this loop
+  }
+}
+
+static bool writeToBridge(Link link, const uint8_t *data, size_t n)
+{
+  if (link == LINK_USB) // only heard on the serial port, so it exists
+    return usbSerial->write(data, n) == n;
+  return blekbd::linkWrite(data, n);
+}
+
+// Sends one request to the relay through the bridge, and writes the reply's text to `reply`. Returns the relay's
+// HTTP status, or -1 if the bridge or relay didn't answer, as HTTPClient does: no reply for `timeoutMs`, or a reply
+// that broke off halfway.
+static int bridgePost(Link link, const String &path, const uint8_t *body, size_t n, Stream *reply, uint32_t timeoutMs)
+{
+  replyEnded = false;
+  xStreamBufferReset(replyBody);
+  __sync_synchronize();
+  unsigned no = ++requestNo;
+  char head[160];
+  int headLength = snprintf(head, sizeof head, "POST %u %u %s\n", no, (unsigned)n, path.c_str());
+  if (!writeToBridge(link, (const uint8_t *)head, headLength) || !writeToBridge(link, body, n))
+    return -1;
+  uint8_t buf[128];
+  for (uint32_t last = millis(); millis() - last < timeoutMs;)
+  {
+    if (size_t got = xStreamBufferReceive(replyBody, buf, sizeof buf, pdMS_TO_TICKS(20)))
+    {
+      last = millis();
+      if (reply)
+        reply->write(buf, got);
+    }
+    else if (replyEnded) // linkTask hands over the whole body before the end, so nothing is left
+      return replyStatus;
+  }
+  return -1;
 }
 
 // Copies bytes into the ring `out`, or back out of it, wrapping at the end.
@@ -664,7 +778,7 @@ static void uploadTask(void *)
       drained = true; // the rest goes in the final request, whose reply is the transcript
       continue;
     }
-    if (!waiting || WiFi.status() != WL_CONNECTED)
+    if (!waiting || (recLink == LINK_WIFI ? WiFi.status() != WL_CONNECTED : !reachable(recLink)))
       continue;
     // A second of silence makes tiny packets, so also send what's there once a second.
     if (waiting < SEG_MIN_BYTES && millis() - lastSend < 1000 && !stopping)
@@ -677,11 +791,17 @@ static void uploadTask(void *)
         break;
     }
     fromOut(outSent, segment, n);
-    http.begin(streamUrl(false));
-    http.addHeader("Authorization", "Bearer " STICK_TOKEN);
-    http.addHeader("Content-Type", "application/octet-stream");
-    int status = http.POST(segment, n);
-    http.end();
+    int status;
+    if (recLink != LINK_WIFI)
+      status = bridgePost(recLink, streamPath(false), segment, n, nullptr, 5000);
+    else
+    {
+      http.begin(serverUrl + streamPath(false));
+      http.addHeader("Authorization", "Bearer " STICK_TOKEN);
+      http.addHeader("Content-Type", "application/octet-stream");
+      status = http.POST(segment, n);
+      http.end();
+    }
     lastStatus = status;
     if (status == 200)
     {
@@ -698,6 +818,8 @@ static void startRecording()
 {
   if (!encoderReady)
     return drawStatus("Encoder error");
+  if (!wifiSetUp && currentLink() == LINK_WIFI)
+    return drawStatus("No Wi-Fi: B+boot");
   queued = ready = encodeLimit = outWritten = outSent = 0;
   encoded = SKIP_START; // the codec's start-up transient is never encoded
   seq = 0;
@@ -705,6 +827,7 @@ static void startRecording()
   stopping = drained = encDone = false;
   resetEncoder = true;
   snprintf(recId, sizeof recId, "%08x%08x", (unsigned)esp_random(), (unsigned)esp_random());
+  recLink = currentLink();
   // At 80 MHz the encoder can't keep up (100% at complexity 2), so run faster while recording.
   if (getCpuFrequencyMhz() < RECORDING_MHZ)
   {
@@ -763,7 +886,7 @@ static void continueRecording()
 enum WaitResult
 {
   WAIT_OK,
-  WAIT_NO_WIFI, // Wi-Fi was gone for 8 s
+  WAIT_NO_WIFI, // Wi-Fi, or the bridge the recording goes to, was gone for 8 s
   WAIT_STALLED  // Wi-Fi is up, but the relay hasn't accepted anything for 10 s (not running, wrong address, refusing)
 };
 
@@ -778,7 +901,7 @@ static WaitResult waitForUpload()
       seen = outSent;
       lastProgress = millis();
     }
-    if (WiFi.status() == WL_CONNECTED)
+    if (recLink == LINK_WIFI ? WiFi.status() == WL_CONNECTED : reachable(recLink))
       lastOnline = millis();
     else if (millis() - lastOnline > 8000)
       return WAIT_NO_WIFI;
@@ -815,36 +938,40 @@ static void finishRecording(size_t from, size_t to)
 {
   if (to - from < FRAME)
     return drawStatus("Too short");
-  if (serverUrl.isEmpty())
-    return drawStatus("No server: B+boot");
   encodeLimit = to;
   __sync_synchronize();
   stopping = true; // after the limit, which is final now
   // On failure the relay keeps what it got, but doesn't transcribe it.
   WaitResult waited = waitForUpload();
   if (waited == WAIT_NO_WIFI)
-    return drawStatus("No Wi-Fi");
+    return drawStatus(recLink == LINK_WIFI ? "No Wi-Fi" : "Bridge gone");
   if (waited == WAIT_STALLED)
     return showUploadError(lastStatus);
   size_t last = outWritten - outSent; // at most SEG_MAX_BYTES, possibly 0
   fromOut(outSent, segment, last);
   drawStatus("Transcribing...");
-  HTTPClient http;
-  http.begin(streamUrl(true));
-  http.addHeader("Authorization", "Bearer " STICK_TOKEN);
-  http.addHeader("Content-Type", "application/octet-stream");
-  http.setTimeout(60000); // a long note takes a while to transcribe (the most HTTPClient allows is 65 s)
-  int status = http.POST(segment, last);
-  outSent = outWritten;
   TypingStream typing;
   uint32_t start = millis();
-  if (status == 200 && mode == KEYBOARD)
+  int status;
+  if (recLink != LINK_WIFI)
+    status = bridgePost(recLink, streamPath(true), segment, last, mode == KEYBOARD ? &typing : nullptr, 60000);
+  else
   {
-    int result = http.writeToStream(&typing);
-    if (result < 0)
-      status = result; // the connection was lost halfway, so the typed text is incomplete
+    HTTPClient http;
+    http.begin(serverUrl + streamPath(true));
+    http.addHeader("Authorization", "Bearer " STICK_TOKEN);
+    http.addHeader("Content-Type", "application/octet-stream");
+    http.setTimeout(60000); // a long note takes a while to transcribe (the most HTTPClient allows is 65 s)
+    status = http.POST(segment, last);
+    if (status == 200 && mode == KEYBOARD)
+    {
+      int result = http.writeToStream(&typing);
+      if (result < 0)
+        status = result; // the connection was lost halfway, so the typed text is incomplete
+    }
+    http.end();
   }
-  http.end();
+  outSent = outWritten;
   if (status != 200)
     return showUploadError(status);
   if (mode == NOTE)
@@ -864,21 +991,17 @@ static void stopRecording()
   ready = queued;
   // Skip the codec's power-on transient and the click of the button.
   size_t from = min(queued, SKIP_START), to = queued > from + SKIP_END ? queued - SKIP_END : from;
-#if ARDUINO_USB_CDC_ON_BOOT
-  if (Serial && queued <= PCM_SAMPLES)
+  if (canLog() && queued <= PCM_SAMPLES)
   { // true only while a program on the computer has the port open; only up to 16 s, which is what the ring holds
     size_t bytes = (to - from) * sizeof(int16_t);
-    Serial.printf("WAV %u\n", (unsigned)bytes);
-    Serial.write((const uint8_t *)(pcm + from), bytes); // raw little-endian PCM; tools/receive_wav.py adds the header
+    usbSerial->printf("WAV %u\n", (unsigned)bytes);
+    usbSerial->write((const uint8_t *)(pcm + from), bytes); // raw little-endian PCM; tools/receive_wav.py adds the header
   }
-#endif
   finishRecording(from, to);
   streaming = false;
-#if ARDUINO_USB_CDC_ON_BOOT
-  if (Serial)
-    Serial.printf("Encoder: %u failed frames, %u bytes of its stack never used, %u bytes of internal RAM free\n",
+  if (canLog())
+    usbSerial->printf("Encoder: %u failed frames, %u bytes of its stack never used, %u bytes of internal RAM free\n",
                   (unsigned)encodeErrors, (unsigned)uxTaskGetStackHighWaterMark(encoderTask), (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
-#endif
   if (idleMhz)
   {
     setCpuFrequencyMhz(idleMhz);
@@ -895,10 +1018,13 @@ void setup()
   M5.Display.setRotation(1);
   Keyboard.onEvent(ARDUINO_USB_HID_KEYBOARD_LED_EVENT, onKeyboardLeds);
   Keyboard.begin();
+  prefs.begin("stick");
+  if (prefs.getBool("serial", false))
+  {
+    usbSerial = new USBCDC(0); // adds the port to what the stick tells the computer it is, so before USB.begin()
+    usbSerial->begin();
+  }
   USB.begin();
-#if ARDUINO_USB_CDC_ON_BOOT
-  Serial.begin();
-#endif
   // The codec outputs ~0.8 s of zeros after it starts, so it runs from boot instead of per recording.
   M5.Speaker.end(); // mic and speaker share one audio codec and I2S bus
   M5.Mic.begin();
@@ -907,21 +1033,30 @@ void setup()
   segment = (uint8_t *)ps_malloc(SEG_MAX_BYTES);
   if (!pcm || !out || !segment)
     pcm = nullptr;
-  prefs.begin("stick");
   serverUrl = prefs.getString("server", "");
   M5.update();
   bool portalAsked = prefs.getBool("portal", false);
   if (portalAsked)
     prefs.remove("portal");
-  if (portalAsked || M5.BtnB.isPressed() || serverUrl.isEmpty() || !WiFiManager().getWiFiIsSaved())
+  // Only when asked: over the laptop bridge the stick needs no Wi-Fi.
+  if (portalAsked || M5.BtnB.isPressed())
     runWifiPortal();
-  WiFi.mode(WIFI_STA);
-  WiFi.begin(); // saved network; connects in the background and reconnects by itself
-  // Modem sleep: the radio sleeps between the router's beacons. MAX skips more of them than the default
-  // (MIN), which saves current when idle at the cost of some latency on the first packet.
-  WiFi.setSleep(WIFI_PS_MAX_MODEM);
+  WiFi.mode(WIFI_STA); // before the check: it reads the saved network from the Wi-Fi driver
+  wifiSetUp = !serverUrl.isEmpty() && WiFiManager().getWiFiIsSaved();
+  if (wifiSetUp)
+  {
+    WiFi.begin(); // saved network; connects in the background and reconnects by itself
+    // Modem sleep: the radio sleeps between the router's beacons. MAX skips more of them than the default
+    // (MIN), which saves current when idle at the cost of some latency on the first packet.
+    WiFi.setSleep(WIFI_PS_MAX_MODEM);
+  }
+  else
+    WiFi.mode(WIFI_OFF); // saves the battery
   blekbd::begin("PathosDictator", prefs.getBool("bt", true));
   // Priority above loop() (1), so sending keeps up while the main loop is busy, e.g. drawing the screen.
+  static StaticStreamBuffer_t replyState;
+  replyBody = xStreamBufferCreateStatic(REPLY_BYTES, 1, (uint8_t *)ps_malloc(REPLY_BYTES + 1), &replyState); // +1: FreeRTOS needs it
+  xTaskCreatePinnedToCore(linkTask, "link", 4096, nullptr, 2, nullptr, 1);
   xTaskCreatePinnedToCore(uploadTask, "upload", 8192, nullptr, 2, &uploader, 1);
   // Core 0 has the Wi-Fi stack, which outranks this task, so the encoder never delays the main loop on core 1.
   xTaskCreatePinnedToCore(encoderMain, "opus", 16384, nullptr, 1, &encoderTask, 0);
@@ -1000,10 +1135,12 @@ void loop()
     }
   }
   static bool wasOnline;
-  if ((WiFi.status() == WL_CONNECTED) != wasOnline && !recording)
+  static Link shownLink;
+  if (((WiFi.status() == WL_CONNECTED) != wasOnline || currentLink() != shownLink) && !recording)
   {
-    wasOnline = !wasOnline;
-    drawScreen(wasOnline ? "Ready" : "Connecting...");
+    wasOnline = WiFi.status() == WL_CONNECTED;
+    shownLink = currentLink();
+    drawScreen(wasOnline || shownLink != LINK_WIFI || !wifiSetUp ? "Ready" : "Connecting...");
   }
   // Not while recording: the Wi-Fi upload sags the battery voltage and the reading drops.
   static uint32_t lastBattery;
